@@ -6516,7 +6516,7 @@ SpectrumChartD3.prototype.drawPeakLabels = function( labelinfos ) {
     if( !info || !info.peak )
       continue;
 
-    const nuclide = info.peak.nuclide || info.peak.xray || info.peak.reaction;
+    const nuclide = info.peak.nuclide || info.peak.xray || info.peak.reaction || info.peak.sum;
     const peak_x = info.centroidXPx;
     const peak_ly = info.centroidMinYPx;
     const peak_uy = info.centroidMaxYPx;
@@ -6529,10 +6529,18 @@ SpectrumChartD3.prototype.drawPeakLabels = function( labelinfos ) {
       labelRows.push( info.energy.toFixed(2) + " keV" );
     
     if( self.options.showNuclideNames && nuclide ) {
-      let txt = nuclide.name;
-      if( self.options.showNuclideEnergies ) // only shown along with the nuclide name
-      txt += ", " + nuclide.energy.toFixed(2).toString() + " keV" + (nuclide.type ? " " + nuclide.type : "");
-      labelRows.push( txt );
+      // A sum peak ("sum") may have no source name, and gives its two energies
+      let txt = nuclide.name ? nuclide.name : "";
+      if( self.options.showNuclideEnergies ) { // only shown along with the nuclide name
+        const energyTxt = Array.isArray(nuclide.energies)
+                          ? (nuclide.energies[0].toFixed(2) + "+" + nuclide.energies[1].toFixed(2))
+                          : nuclide.energy.toFixed(2).toString();
+        txt += (txt.length ? ", " : "") + energyTxt + " keV" + (nuclide.type ? " " + nuclide.type : "");
+      }else if( !txt.length && nuclide.type ) {
+        txt = nuclide.type;
+      }
+      if( txt.length )
+        labelRows.push( txt );
     }//if( show nuclide name and we have a nuclide )
     
     if( !labelRows.length )
@@ -8293,12 +8301,14 @@ SpectrumChartD3.prototype.getPeakInfoObject = function(roi, energy, spectrumInde
   // xray: {name: "Uranium", energy: 114.8440 }
   // reaction: {name: "Fe(n,g)", energy: 4996.23, type: "D.E."}
   let nuc = null;
-  const nucinfo = peak.nuclide || peak.xray || peak.reaction;
-  if( nucinfo && nucinfo.name ){
-    nuc = nucinfo.name + " (";
+  const nucinfo = peak.nuclide || peak.xray || peak.reaction || peak.sum;
+  if( nucinfo && (nucinfo.name || Array.isArray(nucinfo.energies)) ){
+    nuc = (nucinfo.name ? nucinfo.name + " " : "") + "(";
     if( nucinfo.decayParent && (nucinfo.decayParent !== nucinfo.name) )
       nuc = nuc + nucinfo.decayParent + ", ";
-    if( nucinfo.energy )
+    if( Array.isArray(nucinfo.energies) )
+      nuc = nuc + nucinfo.energies[0].toFixed(2) + "+" + nucinfo.energies[1].toFixed(2) + " keV";
+    else if( nucinfo.energy )
       nuc = nuc + nucinfo.energy.toFixed(2) + " keV";
     if( nucinfo.type )
       nuc = nuc + " " + nucinfo.type;
