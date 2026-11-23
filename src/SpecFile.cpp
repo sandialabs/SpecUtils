@@ -2125,9 +2125,11 @@ void SpecFile::set_live_time( const float lt,
     throw runtime_error( "SpecFile::set_live_time(...): measurement"
                          " passed in didnt belong to this SpecFile" );
 
-  const float oldLifeTime = meas->live_time();
+  const float oldLifeTime = ptr->live_time();
   ptr->live_time_ = lt;
-  gamma_live_time_ += (lt-oldLifeTime);
+  // Only records with gamma data contribute to the totals - see recalc_total_counts()
+  if( ptr->gamma_counts_ && !ptr->gamma_counts_->empty() )
+    gamma_live_time_ += (lt-oldLifeTime);
   modified_ = modifiedSinceDecode_ = true;
 }//set_live_time(...)
 
@@ -2141,9 +2143,11 @@ void SpecFile::set_real_time( const float rt, std::shared_ptr<const Measurement>
     throw runtime_error( "SpecFile::set_real_time(...): measurement"
                          " passed in didnt belong to this SpecFile" );
 
-  const float oldRealTime = ptr->live_time();
+  const float oldRealTime = ptr->real_time();
   ptr->real_time_ = rt;
-  gamma_real_time_ += (rt - oldRealTime);
+  // Only records with gamma data contribute to the totals - see recalc_total_counts()
+  if( ptr->gamma_counts_ && !ptr->gamma_counts_->empty() )
+    gamma_real_time_ += (rt - oldRealTime);
   modified_ = modifiedSinceDecode_ = true;
 }//set_real_time(...)
 
