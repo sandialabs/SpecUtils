@@ -76,18 +76,33 @@ bool SpecFile::load_from_phd( std::istream &input )
   std::shared_ptr<Measurement> meas = std::make_shared<Measurement>();
   
   const istream::pos_type orig_pos = input.tellg();
-  
+
   try
   {
+    // The #g_Energy calibration points (channel, energy); they are applied after the whole file has
+    //  been read, as the #g_Spectrum block, which gives the number of channels, may come before or
+    //  after the #g_Energy block.
+    bool have_g_energy = false;
+    vector<pair<float,float>> channel_energy_pairs;
+
     string line;
     size_t linenum = 0;  //for debug purposes only
     bool tested_first_line = false;
-    while( input.good() )
+
+    // When reading a block's data stops at the next block's header line, that line is kept to be
+    //  processed on the next loop iteration, so blocks can come in any order.
+    bool reuse_line = false;
+
+    while( reuse_line || input.good() )
     {
       const size_t max_len = 1024*1024;  //all the files I've seen have been less than like 80 characters
-      SpecUtils::safe_get_line( input, line, max_len );
-      ++linenum;
-      
+      if( !reuse_line )
+      {
+        SpecUtils::safe_get_line( input, line, max_len );
+        ++linenum;
+      }
+      reuse_line = false;
+
       if( line.size() >= (max_len-1) )
         throw runtime_error( "Line greater than 1MB" );
       
@@ -175,8 +190,11 @@ bool SpecFile::load_from_phd( std::istream &input )
             continue;
           
           if( line[0] == '#')
+          {
+            reuse_line = true;  //This is the next blocks header
             break;
-          
+          }
+
           SpecUtils::split_to_floats( line, fields );
           if( fields.empty() ) //allow blank lines
             continue;
@@ -224,6 +242,8 @@ bool SpecFile::load_from_phd( std::istream &input )
             //shouldnt ever get here.
           }//try / catch
         }//if( we have energy range info )
+
+        continue;
       }//if( SpecUtils::istarts_with( line, "#g_Spectrum") )
       
       if( SpecUtils::istarts_with( line, "#Calibration") )
@@ -241,107 +261,43 @@ bool SpecFile::load_from_phd( std::istream &input )
         //...
         //1836.060         5448.4400        0.02968
 
-        try
+        have_g_energy = true;
+        channel_energy_pairs.clear();
+
+        // Read energy-channel data lines until next section or STOP
+        while( SpecUtils::safe_get_line( input, line, 64*1024 ) )
         {
-          vector<pair<float,float>> channel_energy_pairs;
+          trim( line );
+          if( line.empty() )
+            continue;
 
-          // Read energy-channel data lines until next section or STOP
-          while( SpecUtils::safe_get_line( input, line, 64*1024 ) )
+          // Stop at next section marker or STOP keyword
+          if( istarts_with( line, "#" ) )
           {
-            trim( line );
-            if( line.empty() )
-              continue;
-
-            // Stop at next section marker or STOP keyword
-            if( istarts_with( line, "#" ) || iequals_ascii( line, "STOP" ) )
-              break;
-
-            // Parse the three columns: energy, channel, uncertainty
-            vector<float> fields;
-            const bool split_success = SpecUtils::split_to_floats( line.c_str(), line.size(), fields );
-
-            if( !split_success || fields.size() < 2 )
-              continue;  // Skip malformed lines
-
-            const float energy = fields[0];
-            const float channel = fields[1];
-            // fields[2] is uncertainty - ignoring for now
-
-            // Basic sanity check
-            if( energy > 0.0f && channel >= 0.0f )
-              channel_energy_pairs.push_back( make_pair( channel, energy ) );
-          }//while( reading energy-channel pairs )
-
-          // Check if we got usable data
-          if( channel_energy_pairs.empty() )
-            throw runtime_error( "No valid energy-channel pairs found" );
-
-          // Determine polynomial order based on number of points
-          size_t num_coefficients = 2;  // Default: linear with offset
-
-          if( channel_energy_pairs.size() == 1 )
-          {
-            // Single point: linear through origin if energy > 100 keV
-            if( channel_energy_pairs[0].second <= 100.0f )
-              throw runtime_error( "Single calibration point with energy <= 100 keV" );
-            num_coefficients = 1;  // Just gain, no offset
-          }else if( channel_energy_pairs.size() >= 5 )
-          {
-            num_coefficients = 3;  // Quadratic
-          }
-          // else 2-4 points: use 2 coefficients (linear with offset)
-
-          // Fit polynomial coefficients using the utility function
-          vector<float> coeffs = SpecUtils::fit_poly_energy_cal_from_points( channel_energy_pairs, num_coefficients );
-
-          // Validate coefficients are reasonable
-          if( coeffs.size() < 2 )
-            throw runtime_error( "Failed to compute calibration coefficients" );
-
-          // Check gain is positive
-          if( coeffs.size() >= 2 && coeffs[1] <= 0.0f )
-            throw runtime_error( "Negative or zero gain in energy calibration" );
-
-          // Create energy calibration and validate energy range
-          if( !meas->gamma_counts_ || meas->gamma_counts_->empty() )
-            throw runtime_error( "No gamma spectrum data available for energy calibration" );
-
-          const size_t num_channels = meas->gamma_counts_->size();
-          auto newcal = make_shared<EnergyCalibration>();
-          newcal->set_polynomial( num_channels, coeffs, {} );
-
-          const float lower_energy = newcal->lower_energy();
-          const float upper_energy_cal = newcal->upper_energy();
-
-          // Reject if energy range is unreasonable
-          if( upper_energy_cal < 300.0f )
-            throw runtime_error( "Upper energy < 300 keV" );
-
-          if( upper_energy_cal > 15000.0f )
-            throw runtime_error( "Upper energy > 15 MeV" );
-
-          // If we already have a calibration from the simpler method (lines 213-226),
-          // check that this one is roughly compatible before replacing it
-          if( meas->energy_calibration_ && meas->energy_calibration_->valid() )
-          {
-            const float existing_upper = meas->energy_calibration_->upper_energy();
-            const float diff_percent = fabs( upper_energy_cal - existing_upper ) / existing_upper * 100.0f;
-
-            // Allow up to 10% difference
-            if( diff_percent > 10.0f )
-            {
-              meas->parse_warnings_.push_back( "Energy calibration from #g_Energy section differs significantly from upper energy value" );
-            }
+            reuse_line = true;  //This is the next blocks header
+            break;
           }
 
-          // Set the new calibration
-          meas->energy_calibration_ = newcal;
+          if( iequals_ascii( line, "STOP" ) )
+            break;
 
-        }catch( std::exception &e )
-        {
-          // Failed to parse or create energy calibration - just continue without it
-          meas->parse_warnings_.push_back( "Failed to parse #g_Energy section: " + string(e.what()) );
-        }
+          // Parse the three columns: energy, channel, uncertainty
+          vector<float> fields;
+          const bool split_success = SpecUtils::split_to_floats( line.c_str(), line.size(), fields );
+
+          if( !split_success || fields.size() < 2 )
+            continue;  // Skip malformed lines
+
+          const float energy = fields[0];
+          const float channel = fields[1];
+          // fields[2] is uncertainty - ignoring for now
+
+          // Basic sanity check
+          if( energy > 0.0f && channel >= 0.0f )
+            channel_energy_pairs.push_back( make_pair( channel, energy ) );
+        }//while( reading energy-channel pairs )
+
+        continue;
       }//if( "#g_Energy" )
       
       if( SpecUtils::istarts_with( line, "#g_Resolution") )
@@ -369,7 +325,78 @@ bool SpecFile::load_from_phd( std::istream &input )
     
     if( !meas->gamma_counts_ || meas->gamma_counts_->empty() )
       throw runtime_error( "Didnt find gamma spectrum" );
-    
+
+    if( have_g_energy )
+    {
+      try
+      {
+        // Check if we got usable data
+        if( channel_energy_pairs.empty() )
+          throw runtime_error( "No valid energy-channel pairs found" );
+
+        // Determine polynomial order based on number of points
+        size_t num_coefficients = 2;  // Default: linear with offset
+
+        if( channel_energy_pairs.size() == 1 )
+        {
+          // Single point: linear through origin if energy > 100 keV
+          if( channel_energy_pairs[0].second <= 100.0f )
+            throw runtime_error( "Single calibration point with energy <= 100 keV" );
+          num_coefficients = 1;  // Just gain, no offset
+        }else if( channel_energy_pairs.size() >= 5 )
+        {
+          num_coefficients = 3;  // Quadratic
+        }
+        // else 2-4 points: use 2 coefficients (linear with offset)
+
+        // Fit polynomial coefficients using the utility function
+        const vector<float> coeffs = SpecUtils::fit_poly_energy_cal_from_points( channel_energy_pairs, num_coefficients );
+
+        // Validate coefficients are reasonable
+        if( coeffs.size() < 2 )
+          throw runtime_error( "Failed to compute calibration coefficients" );
+
+        // Check gain is positive
+        if( coeffs[1] <= 0.0f )
+          throw runtime_error( "Negative or zero gain in energy calibration" );
+
+        // Create energy calibration and validate energy range
+        const size_t num_channels = meas->gamma_counts_->size();
+        auto newcal = make_shared<EnergyCalibration>();
+        newcal->set_polynomial( num_channels, coeffs, {} );
+
+        const float upper_energy_cal = newcal->upper_energy();
+
+        // Reject if energy range is unreasonable
+        if( upper_energy_cal < 300.0f )
+          throw runtime_error( "Upper energy < 300 keV" );
+
+        if( upper_energy_cal > 15000.0f )
+          throw runtime_error( "Upper energy > 15 MeV" );
+
+        // If we already have a calibration from the #g_Spectrum energy span, check that this one
+        //  is roughly compatible before replacing it
+        if( meas->energy_calibration_ && meas->energy_calibration_->valid() )
+        {
+          const float existing_upper = meas->energy_calibration_->upper_energy();
+          const float diff_percent = fabs( upper_energy_cal - existing_upper ) / existing_upper * 100.0f;
+
+          // Allow up to 10% difference
+          if( diff_percent > 10.0f )
+          {
+            meas->parse_warnings_.push_back( "Energy calibration from #g_Energy section differs significantly from upper energy value" );
+          }
+        }
+
+        // Set the new calibration
+        meas->energy_calibration_ = newcal;
+      }catch( std::exception &e )
+      {
+        // Failed to parse or create energy calibration - just continue without it
+        meas->parse_warnings_.push_back( "Failed to parse #g_Energy section: " + string(e.what()) );
+      }
+    }//if( have_g_energy )
+
     measurements_.push_back( meas );
     
     cleanup_after_load();

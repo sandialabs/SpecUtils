@@ -402,6 +402,16 @@ namespace  SpecUtils
   std::string cp1251_to_utf8( const std::string &str );
 
 
+  /** Converts a Windows-1252 (Western European) encoded byte string to UTF-8; for example, text
+   in Genie 2000 CNF files from Spanish or German systems.
+
+   If the input is already valid UTF-8 (which includes plain ASCII), it is returned unchanged;
+   otherwise bytes 0x80..0xFF are mapped through the Windows-1252 code page, with its five
+   undefined bytes becoming U+FFFD.
+   */
+  std::string cp1252_to_utf8( const std::string &str );
+
+
   /** \brief Prints the floating point value into its most compact form, for the specified
    number of significant figures.
    

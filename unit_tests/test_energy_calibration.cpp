@@ -871,3 +871,63 @@ TEST_CASE( "CALp detector names cannot inject records" )
   CHECK( write_CALp_file(output, calibration, "Detector A") );
   CHECK( output.str().find("Detector A") != std::string::npos );
 }
+
+
+TEST_CASE( "Leading equal lower channel energies are nudged down" )
+{
+  // e.g., a RIIDEye N42 file has lower channel energies {0, 0, 0, 1.93823, 4.63947, ...} keV
+  const vector<float> edges{ 0.0f, 0.0f, 0.0f, 1.94f, 4.64f };
+  const vector<float> expected{ -2.0f*1.94f/3.0f, -1.94f/3.0f, 0.0f, 1.94f, 4.64f };
+
+  const auto check_energies = [&expected]( const EnergyCalibration &cal ) {
+    REQUIRE( cal.type() == EnergyCalType::LowerChannelEdge );
+    REQUIRE( cal.channel_energies() );
+    const vector<float> &energies = *cal.channel_energies();
+    REQUIRE( energies.size() == expected.size() );
+    for( size_t i = 0; i < expected.size(); ++i )
+      CHECK( energies[i] == doctest::Approx(expected[i]) );
+  };
+
+  EnergyCalibration cal;
+  CHECK_NOTHROW( cal.set_lower_channel_energy( 4, edges ) );
+  check_energies( cal );
+
+  vector<float> moved_edges = edges;
+  EnergyCalibration moved_cal;
+  CHECK_NOTHROW( moved_cal.set_lower_channel_energy( 4, std::move(moved_edges) ) );
+  check_energies( moved_cal );
+
+  // With only `num_channels` energies, the upper energy is extrapolated from the end
+  CHECK_NOTHROW( cal.set_lower_channel_energy( 3, vector<float>{5.0f, 5.0f, 6.0f} ) );
+  REQUIRE( cal.channel_energies() );
+  CHECK( *cal.channel_energies() == vector<float>{4.5f, 5.0f, 6.0f, 7.0f} );
+
+  // Up to nine leading energies may be equal, but not ten
+  vector<float> nine_equal( 9, 0.0f ), ten_equal( 10, 0.0f );
+  for( float energy = 1.0f; energy < 20.0f; energy += 1.0f )
+  {
+    nine_equal.push_back( energy );
+    ten_equal.push_back( energy );
+  }
+  CHECK_NOTHROW( cal.set_lower_channel_energy( nine_equal.size() - 1, nine_equal ) );
+  REQUIRE( cal.channel_energies() );
+  for( size_t i = 1; i < cal.channel_energies()->size(); ++i )
+    CHECK( (*cal.channel_energies())[i] > (*cal.channel_energies())[i-1] );
+  CHECK( (*cal.channel_energies())[8] == 0.0f );
+
+  const EnergyCalibration before = cal;
+  CHECK_THROWS( cal.set_lower_channel_energy( ten_equal.size() - 1, ten_equal ) );
+  CHECK( *cal.channel_energies() == *before.channel_energies() );
+
+  // All equal, or equal values other than at the start, are still invalid
+  CHECK_THROWS( cal.set_lower_channel_energy( 2, vector<float>{1.0f, 1.0f, 1.0f} ) );
+  CHECK_THROWS( cal.set_lower_channel_energy( 3, vector<float>{0.0f, 1.0f, 1.0f, 2.0f} ) );
+
+  // If the nudged values cant be distinct floats (the first non-zero width is tiny compared to the
+  //  energy), the calibration is invalid; here only two floats exist in [1E8 - 8, 1E8].
+  vector<float> tiny_width( 9, 1.0E8f );
+  tiny_width.push_back( 1.0E8f + 8.0f );
+  tiny_width.push_back( 1.0E8f + 16.0f );
+  CHECK_THROWS( cal.set_lower_channel_energy( tiny_width.size() - 1, tiny_width ) );
+  CHECK( *cal.channel_energies() == *before.channel_energies() );
+}//TEST_CASE( "Leading equal lower channel energies are nudged down" )

@@ -315,6 +315,62 @@ TEST_CASE( "check non-null termination"  )
 }//TEST_CASE( "check non-null termination"  )
 
 
+TEST_CASE( "leading delimiters" )
+{
+  // All float-parsing backends (boost, strtod, from_chars, fast_float) should skip leading
+  //  delimiters, and a leading '+'; e.g., IEC 1455 lines, and ARAM "<channels> 0 0 ..." elements.
+  vector<float> results;
+  string input = " 93398.112000  93444.690000  1024";
+  bool ok = SpecUtils::split_to_floats( input.c_str(), input.size(), results );
+  CHECK( ok );
+  REQUIRE_EQ( results.size(), 3 );
+  CHECK_EQ( results[0], 93398.112f );
+  CHECK_EQ( results[1], 93444.69f );
+  CHECK_EQ( results[2], 1024.0f );
+
+  input = "\t\r\n, +5 6,-7";
+  ok = SpecUtils::split_to_floats( input.c_str(), input.size(), results );
+  CHECK( ok );
+  REQUIRE_EQ( results.size(), 3 );
+  CHECK_EQ( results[0], 5.0f );
+  CHECK_EQ( results[1], 6.0f );
+  CHECK_EQ( results[2], -7.0f );
+
+  input = "  +.5";
+  ok = SpecUtils::split_to_floats( input.c_str(), input.size(), results );
+  CHECK( ok );
+  REQUIRE_EQ( results.size(), 1 );
+  CHECK_EQ( results[0], 0.5f );
+
+  // Only delimiters is valid, but gives no values
+  input = " \t ";
+  ok = SpecUtils::split_to_floats( input.c_str(), input.size(), results );
+  CHECK( ok );
+  CHECK( results.empty() );
+
+  // Leading delimiters followed by text is still invalid
+  input = "  abc 1";
+  ok = SpecUtils::split_to_floats( input.c_str(), input.size(), results );
+  CHECK( !ok );
+  CHECK( results.empty() );
+
+  vector<int> int_results;
+  vector<long long> ll_results;
+  input = "  +7, 8\t-9";
+  ok = SpecUtils::split_to_ints( input.c_str(), input.size(), int_results );
+  CHECK( ok );
+  ok = SpecUtils::split_to_long_longs( input.c_str(), input.size(), ll_results );
+  CHECK( ok );
+  REQUIRE_EQ( int_results.size(), 3 );
+  REQUIRE_EQ( ll_results.size(), 3 );
+  CHECK_EQ( int_results[0], 7 );
+  CHECK_EQ( int_results[1], 8 );
+  CHECK_EQ( int_results[2], -9 );
+  CHECK_EQ( ll_results[0], 7LL );
+  CHECK_EQ( ll_results[2], -9LL );
+}//TEST_CASE( "leading delimiters" )
+
+
 TEST_CASE( "split_to_floats_cambio_fix"  )
 {
   const char *input = "9.9, 88.3, 0, 10, 0.0, 9, -1 0 0.0 0,0,  1";

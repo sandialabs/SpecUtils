@@ -179,6 +179,11 @@ namespace SpecUtils
     in (less than sm_min_channels channels, more than sm_max_channels, or non-monotonically
     increasing channel energies, or a single channel without two energies passed in), or if channel
     energies does not have at least num_channels entries.
+
+    The exception to channel energies having to be strictly increasing is that up to the first nine
+    may all be equal (e.g., {0, 0, 0, 1.94, 4.64, ...} keV, seen from a RIIDEye); all but the last of
+    these equal values are then nudged down, in steps of the first non-zero channel width divided by
+    the number of equal values (e.g., to {-1.29, -0.65, 0, 1.94, 4.64, ...} keV).
      
     \TODO: overload this function call take a rvalue reference to the vector
     */
@@ -292,12 +297,14 @@ namespace SpecUtils
     static const float sm_polynomial_offset_limit;
     
   protected:
-    /** Checks the channel energies is acceptable (e.g., enough channels, and monotonically
-     increasing values).
+    /** Checks the channel energies is acceptable (e.g., enough channels, and strictly increasing
+     values - except up to the first nine values may all be equal, see #set_lower_channel_energy).
+
+     Returns the number of equal values at the start of `energies` (one if the first two differ).
 
      Throws exception if error is found.
      */
-    void check_lower_energies( const size_t nchannels, const std::vector<float> &energies );
+    size_t check_lower_energies( const size_t nchannels, const std::vector<float> &energies );
 
     /** Recomputes the cached cubic splines from the current deviation pairs.
      Must be called after every modification of m_deviation_pairs.

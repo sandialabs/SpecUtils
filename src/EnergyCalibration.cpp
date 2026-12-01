@@ -44,6 +44,44 @@
 
 using namespace std;
 
+namespace
+{
+  /** The most lower channel energies, at the start of a spectrum, that may all have the same value;
+   these zero-width channels (e.g., {0, 0, 0, 1.94, 4.64, ...} keV in a RIIDEye N42 file) are
+   nudged down, to make the energies strictly increasing.
+   */
+  const size_t sm_max_leading_equal_energies = 9;
+
+  /** Returns the value channel `index` gets when the first `num_equal` (equal) lower channel
+   energies are nudged down: all but the last of them are lowered, in steps of the first non-zero
+   channel width divided by `num_equal`.  Requires `index < num_equal < energies.size()`.
+   */
+  float nudged_leading_energy( const std::vector<float> &energies, const size_t num_equal,
+                               const size_t index )
+  {
+    assert( (index < num_equal) && (num_equal < energies.size()) );
+    const float value = energies[num_equal - 1];
+    if( (index + 1) == num_equal )
+      return value;
+    const float step = (energies[num_equal] - value) / static_cast<float>(num_equal);
+    return value - static_cast<float>(num_equal - 1 - index) * step;
+  }//nudged_leading_energy(...)
+
+
+  /** Nudges down the first `num_equal` lower channel energies, as returned by
+   `EnergyCalibration::check_lower_energies(...)`, so they are strictly increasing.
+   */
+  void nudge_leading_equal_energies( std::vector<float> &energies, const size_t num_equal )
+  {
+    // Compute from the original values, before modifying any of them.
+    std::vector<float> nudged( num_equal );
+    for( size_t i = 0; i < num_equal; ++i )
+      nudged[i] = nudged_leading_energy( energies, num_equal, i );
+    std::copy( begin(nudged), end(nudged), begin(energies) );
+  }//nudge_leading_equal_energies(...)
+}//namespace
+
+
 namespace SpecUtils
 {
 // Forward declarations for spline-accepting overloads (internal to this file)
@@ -230,8 +268,8 @@ void EnergyCalibration::set_full_range_fraction( const size_t num_channels,
 }//set_full_range_fraction(...)
   
 
-void EnergyCalibration::check_lower_energies( const size_t num_channels,
-                                              const std::vector<float> &channel_energies )
+size_t EnergyCalibration::check_lower_energies( const size_t num_channels,
+                                                const std::vector<float> &channel_energies )
 {
   if( num_channels < sm_min_channels )
     throw runtime_error( "EnergyCalibration::set_lower_channel_energy: must be called with >=1"
@@ -246,14 +284,37 @@ void EnergyCalibration::check_lower_energies( const size_t num_channels,
                          " for the specified number of channels." );
   
   const size_t numsrc_channels = std::min( num_channels+1, channel_energies.size() );
+
+  // A few equal energies are allowed at the start of the spectrum (they will be nudged down);
+  //  after them, the energies must be strictly increasing.
+  size_t num_equal = 1;
+  while( (num_equal < numsrc_channels) && (channel_energies[num_equal] == channel_energies[0]) )
+    ++num_equal;
+
+  const string invalid_msg = "EnergyCalibration::set_lower_channel_energy: invalid calibration"
+                             " passed in at channel ";
+  if( (num_equal > sm_max_leading_equal_energies) || (num_equal >= numsrc_channels) )
+    throw std::runtime_error( invalid_msg + "1" );
+
   for( size_t i = 0; i < numsrc_channels; ++i )
   {
     if( !std::isfinite(channel_energies[i])
-        || (i && channel_energies[i] <= channel_energies[i-1]) )
-      throw std::runtime_error( "EnergyCalibration::set_lower_channel_energy: invalid calibration"
-                                " passed in at channel " + std::to_string(i) );
+        || ((i >= num_equal) && (channel_energies[i] <= channel_energies[i-1])) )
+      throw std::runtime_error( invalid_msg + std::to_string(i) );
   }
-}//void check_lower_energies( const std::vector<float> &channel_energies )
+
+  // Make sure the nudged energies are finite and distinct, as floats (e.g., the first non-zero
+  //  channel width isnt tiny compared to the energy).
+  for( size_t i = 0; (num_equal > 1) && (i < num_equal); ++i )
+  {
+    const float nudged = nudged_leading_energy( channel_energies, num_equal, i );
+    if( !std::isfinite(nudged)
+        || (i && (nudged <= nudged_leading_energy( channel_energies, num_equal, i - 1 ))) )
+      throw std::runtime_error( invalid_msg + std::to_string(i) );
+  }
+
+  return num_equal;
+}//size_t check_lower_energies( const std::vector<float> &channel_energies )
 
 
 void EnergyCalibration::set_lower_channel_energy( const size_t num_channels,
@@ -263,8 +324,8 @@ void EnergyCalibration::set_lower_channel_energy( const size_t num_channels,
     throw runtime_error( "EnergyCalibration::set_lower_channel_energy: at least two channel"
                         " energies must be passed in." );
   
-  check_lower_energies( num_channels, channel_energies );
-  
+  const size_t num_leading_equal = check_lower_energies( num_channels, channel_energies );
+
   auto energies = std::make_shared<std::vector<float>>( num_channels + 1 );
   const size_t numsrc_channels = std::min( num_channels+1, channel_energies.size() );
   memcpy( &((*energies)[0]), &(channel_energies[0]), sizeof(float)*numsrc_channels );
@@ -284,7 +345,12 @@ void EnergyCalibration::set_lower_channel_energy( const size_t num_channels,
                            " channel energy is invalid" );
     (*energies)[num_channels] = upper_float;
   }
-  
+
+  // The extrapolation above only uses energies that nudging doesnt change (it leaves the last of the
+  //  leading equal energies as-is), so it doesnt matter that we nudge after it.
+  if( num_leading_equal > 1 )
+    nudge_leading_equal_energies( *energies, num_leading_equal );
+
   m_coefficients.clear();
   m_deviation_pairs.clear();
   m_deviation_pair_spline.clear();
@@ -301,7 +367,7 @@ void EnergyCalibration::set_lower_channel_energy( const size_t num_channels,
     throw runtime_error( "EnergyCalibration::set_lower_channel_energy: at least two channel"
                         " energies must be passed in." );
   
-  check_lower_energies( num_channels, channel_energies );
+  const size_t num_leading_equal = check_lower_energies( num_channels, channel_energies );
   assert( channel_energies.size() >= num_channels );
 
   // Compute, and validate, the extrapolated upper channel edge _before_ moving `channel_energies`,
@@ -330,7 +396,11 @@ void EnergyCalibration::set_lower_channel_energy( const size_t num_channels,
 
   if( energies->size() > (num_channels+1) )
     energies->resize( num_channels+1 );
-  
+
+  // Validated by `check_lower_energies(...)` above, so this wont throw
+  if( num_leading_equal > 1 )
+    nudge_leading_equal_energies( *energies, num_leading_equal );
+
   m_coefficients.clear();
   m_deviation_pairs.clear();
   m_deviation_pair_spline.clear();
