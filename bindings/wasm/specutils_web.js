@@ -30,14 +30,15 @@ var EXPORT_FORMATS = [
   { name: 'GR-135 (v2)',        index: 10 },
   { name: 'SPE (IAEA)',         index: 11 },
   { name: 'CNF (Canberra)',     index: 12 },
-  { name: 'TKA',                index: 13 }
+  { name: 'TKA',                index: 13 },
+  { name: 'ASC (GADRAS)',       index: 14 }
 ];
 
 // File extension suggestions for each format
 var EXPORT_EXTENSIONS = {
   0: '.txt', 1: '.csv', 2: '.pcf', 3: '.n42', 4: '.n42',
   5: '.chn', 6: '.spc', 7: '.spc', 8: '.spc', 9: '.gr130',
-  10: '.gr135', 11: '.spe', 12: '.cnf', 13: '.tka'
+  10: '.gr135', 11: '.spe', 12: '.cnf', 13: '.tka', 14: '.asc'
 };
 
 // Spectrum line colors for multi-detector display

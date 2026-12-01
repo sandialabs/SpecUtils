@@ -126,7 +126,7 @@ There are four main classes defined by this module: `SpecFile`, `SpecRecord`, `R
   - `riidAnalysis()`: Returns a `RiidAnalysis` object if available in spectrum file, otherwise `null`.
   - `writeToFile( path, format, wantedDetectorNames, wantedSampleNumbers, wantedSourceTypes, forceOverwrite )`: Writes the spectrum file information to a new file.  You must provide at least the first two arguments.  Will throw exception on error.
     - `path`: filesystem location, as a *String*, to write the file.
-    - `format`: Spectrum file format to write. Must be one of the following *String*s:  "TXT", "CSV", "PCF", "N42-2006", "N42-2012", "CHN", "SPC-int", "SPC", "SPC-float", "SPC-ascii", "GR130v0", "GR135v2", "SPE", "IAEA", "HTML".
+    - `format`: Spectrum file format to write. Must be one of the following *String*s:  "TXT", "CSV", "PCF", "N42-2006", "N42-2012", "CHN", "SPC-int", "SPC", "SPC-float", "SPC-ascii", "GR130v0", "GR135v2", "SPE", "IAEA", "CNF", "TKA", "ASC", "HTML".
     - `wantedDetectorNames`, `wantedSampleNumbers`, `wantedSourceTypes`: same semantics and meaning as for `records()`.  Allows filtering which `SpecRecord` are included in the output file.
     - `forceOverwrite`: A *Boolean*, that if specified will force overwriting the output file, if it already exists.  If argument is not given, defaults to `false`.
   - `isSearchMode()`: Returns *Boolean* indicating if the spectrum file was a search-mode, or RPM measurement where there are samples for many consecutive time periods.

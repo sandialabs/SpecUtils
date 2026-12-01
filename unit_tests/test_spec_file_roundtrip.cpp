@@ -131,6 +131,13 @@ static vector<FormatInfo> get_formats()
   } );
 
   formats.push_back( {
+    SaveSpectrumAsType::Asc, "Asc",
+    false, true, true, true, false, true, true, 0.001f,
+    true, 1,
+    []( SpecFile &sf, istream &is ) { return sf.load_from_asc( is ); }
+  } );
+
+  formats.push_back( {
     SaveSpectrumAsType::Txt, "Txt",
     false, true, true, false, false, true, true, 0.001f,
     false, 0,
@@ -320,7 +327,8 @@ static void compare_roundtrip( const SpecFile &original,
     // For formats that truly preserve record structure, check measurement count
     if( fmt.format == SaveSpectrumAsType::N42_2012
        || fmt.format == SaveSpectrumAsType::N42_2006
-       || fmt.format == SaveSpectrumAsType::Pcf )
+       || fmt.format == SaveSpectrumAsType::Pcf
+       || fmt.format == SaveSpectrumAsType::Asc )
     {
       CHECK_MESSAGE( reloaded.num_measurements() == original.num_measurements(),
         fmt.name << ": measurement count mismatch: original=" << original.num_measurements()
@@ -391,7 +399,8 @@ static void compare_roundtrip( const SpecFile &original,
     if( fmt.preserves_start_time
         && (fmt.format == SaveSpectrumAsType::N42_2012
             || fmt.format == SaveSpectrumAsType::N42_2006
-            || fmt.format == SaveSpectrumAsType::Pcf)
+            || fmt.format == SaveSpectrumAsType::Pcf
+            || fmt.format == SaveSpectrumAsType::Asc)
         && (reloaded.num_measurements() == original.num_measurements()) )
     {
       const auto tolerance = std::chrono::seconds( fmt.start_time_tolerance_sec );
@@ -641,6 +650,368 @@ TEST_CASE( "N42-2012 search-mode with leading background keeps sample numbers" )
     }//for( loop over samples )
   }//for( const int first_sample : {1, 5} )
 }//TEST_CASE( "N42-2012 search-mode with leading background keeps sample numbers" )
+
+
+TEST_CASE( "ASC write and read back" )
+{
+  // A background and two foreground samples, from two detectors with different calibrations,
+  //  with neutrons and the file-level information the ASC DNDO block holds.
+  SpecFile spec;
+  spec.set_uuid( "01234567-89ab-cdef-0123-456789abcdef" );
+  spec.set_inspection( "Primary" );
+  spec.set_lane_number( 3 );
+  spec.set_instrument_type( "PortalMonitor" );
+  spec.set_manufacturer( "Acme" );
+  spec.set_instrument_model( "RPM-9000" );
+  spec.set_instrument_id( "SN1234" );
+  spec.set_measurement_location_name( "Gate 3" );
+  spec.set_remarks( { "Some remark", "ItemDescription: Truck", "CargoType: Bananas", "OccupancyNumber: 7" } );
+
+  // The gains need more than the four significant figures GADRAS writes parameters with
+  auto poly_cal = make_shared<EnergyCalibration>();
+  poly_cal->set_polynomial( 1024, { -1.25f, 2.937713f, 1.2e-5f }, {} );
+  auto frf_cal = make_shared<EnergyCalibration>();
+  frf_cal->set_full_range_fraction( 1024, { 3.5f, 3001.237f, -10.5f, 1.25f, 0.5f }, {} );
+
+  const vector<string> det_names = { "Aa1", "Ba1" };
+  const SpecUtils::time_point_t start = SpecUtils::time_from_string( "2024-03-05T10:11:12.34" );
+  for( int sample = 1; sample <= 3; ++sample )
+  {
+    for( size_t det = 0; det < det_names.size(); ++det )
+    {
+      const bool non_integer = ((sample == 3) && (det == 1));
+      auto counts = make_shared<vector<float>>( 1024 );
+      for( size_t i = 0; i < counts->size(); ++i )
+      {
+        (*counts)[i] = static_cast<float>( (7*i + 13*det + 101*sample) % 1000 );
+        if( non_integer )  // e.g., background subtracted, so with some negative values
+          (*counts)[i] = 0.123f*(*counts)[i] - 1.5f;
+      }
+
+      auto m = make_shared<Measurement>();
+      m->set_gamma_counts( counts, 299.987f + sample, 300.0123f + sample );
+      m->set_neutron_counts( { static_cast<float>( 10*(sample - 1) + det ) }, 299.987f + sample );
+      m->set_energy_calibration( det ? frf_cal : poly_cal );
+      m->set_sample_number( sample );
+      m->set_detector_name( det_names[det] );
+      m->set_source_type( (sample == 1) ? SourceType::Background : SourceType::Foreground );
+      m->set_title( (sample == 1) ? string() : ("Survey " + std::to_string(sample)) );
+      m->set_start_time( start + chrono::seconds( 300*(sample - 1) ) );
+      m->set_remarks( { "Description: Inject run, test", "Source: Cs137,100uCi{26,10}" } );
+      m->set_pcf_tag( (sample == 2) ? 'T' : '\0' );
+      m->set_occupancy_status( (sample == 1) ? OccupancyStatus::NotOccupied : OccupancyStatus::Occupied );
+      spec.add_measurement( m, false );
+    }//for( loop over detectors )
+  }//for( loop over samples )
+  spec.cleanup_after_load( SpecFile::DontChangeOrReorderSamples );
+  REQUIRE( spec.num_measurements() == 6 );
+
+  stringstream strm;
+  REQUIRE( spec.write_asc( strm ) );
+  const string asc = strm.str();
+
+  // The layout GADRAS writes
+  CHECK( SpecUtils::istarts_with( asc, "  1024 ECAL " ) );
+  CHECK( asc.find( "Primary                                ! DNDO%Inspection\r\n" ) != string::npos );
+  CHECK( asc.find( "\r\n! Record # 1\r\nBackground Det=Aa1\r\nInject run, test\r\nCs137,100uCi{26,10}\r\n \r\n05-Mar-2024 10:11:12.34\r\n" ) != string::npos );
+  CHECK( asc.find( "! Record # 6\r\nSurvey 3 Foreground Det=Ba1\r\n" ) != string::npos );
+  CHECK( asc.find( "! Record # 7" ) == string::npos );
+
+  SpecFile reread;
+  {
+    istringstream input( asc );
+    REQUIRE( reread.load_from_asc( input ) );
+  }
+
+  CHECK( reread.uuid() == spec.uuid() );
+  CHECK( reread.inspection() == "Primary" );
+  CHECK( reread.lane_number() == 3 );
+  CHECK( reread.instrument_type() == "PortalMonitor" );
+  CHECK( reread.manufacturer() == "Acme" );
+  CHECK( reread.instrument_model() == "RPM-9000" );
+  CHECK( reread.instrument_id() == "SN1234" );
+  CHECK( reread.measurement_location_name() == "Gate 3" );
+  for( const string &remark : spec.remarks() )
+  {
+    CAPTURE( remark );
+    CHECK( std::count( begin(reread.remarks()), end(reread.remarks()), remark ) == 1 );
+  }
+
+  REQUIRE( reread.num_measurements() == spec.num_measurements() );
+  for( size_t i = 0; i < spec.num_measurements(); ++i )
+  {
+    CAPTURE( i );
+    const shared_ptr<const Measurement> orig = spec.measurement_at_index( i );
+    const shared_ptr<const Measurement> back = reread.measurement_at_index( i );
+
+    // The source type is added to the title, if the title doesnt already indicate it
+    CHECK( back->title() == (orig->title().empty() ? string("Background") : (orig->title() + " Foreground")) );
+    CHECK( back->sample_number() == orig->sample_number() );
+    CHECK( back->detector_name() == orig->detector_name() );
+    CHECK( back->source_type() == orig->source_type() );
+    CHECK( back->occupied() == orig->occupied() );
+    CHECK( back->pcf_tag() == orig->pcf_tag() );
+    // Values are written with enough digits to read back the same float, but some float parsing
+    //  methods SpecUtils can be built with (i.e., boost) can be off by a bit in the last place.
+    CHECK( back->live_time() == doctest::Approx( orig->live_time() ).epsilon( 2.5E-7 ) );
+    CHECK( back->real_time() == doctest::Approx( orig->real_time() ).epsilon( 2.5E-7 ) );
+    CHECK( back->start_time() == orig->start_time() );
+    CHECK( back->contained_neutron() );
+    CHECK( back->neutron_counts_sum() == orig->neutron_counts_sum() );
+    CHECK( back->remarks() == orig->remarks() );
+
+    // Counts read back to float precision, including the non-integer spectrum
+    REQUIRE( back->gamma_counts() );
+    const vector<float> &orig_counts = *orig->gamma_counts();
+    const vector<float> &back_counts = *back->gamma_counts();
+    REQUIRE( back_counts.size() == orig_counts.size() );
+    double max_rel_diff = 0.0;
+    for( size_t channel = 0; channel < orig_counts.size(); ++channel )
+    {
+      const double diff = fabs( double(orig_counts[channel]) - back_counts[channel] );
+      max_rel_diff = std::max( max_rel_diff, diff / std::max( 1.0, fabs( double(orig_counts[channel]) ) ) );
+    }
+    CHECK( max_rel_diff < 2.5E-7 );
+
+    // Polynomial calibrations are written as full range fraction coefficients
+    const shared_ptr<const vector<float>> orig_energies = orig->channel_energies();
+    const shared_ptr<const vector<float>> back_energies = back->channel_energies();
+    REQUIRE( orig_energies );
+    REQUIRE( back_energies );
+    REQUIRE( orig_energies->size() == back_energies->size() );
+    double max_energy_diff = 0.0;
+    for( size_t channel = 0; channel < orig_energies->size(); ++channel )
+      max_energy_diff = std::max( max_energy_diff, fabs( double((*orig_energies)[channel]) - (*back_energies)[channel] ) );
+    CHECK( max_energy_diff < 0.01 );
+  }//for( loop over measurements )
+
+  // Writing what was read back in gives the same file; except, as above, the last digit of
+  //  floating point values may differ for some float parsing methods (which can then change
+  //  where lines wrap), so we compare word by word.
+  stringstream rewritten;
+  REQUIRE( reread.write_asc( rewritten ) );
+  if( rewritten.str() != asc )
+  {
+    vector<string> orig_words, rewritten_words;
+    SpecUtils::split( orig_words, asc, " \r\n" );
+    SpecUtils::split( rewritten_words, rewritten.str(), " \r\n" );
+    REQUIRE( orig_words.size() == rewritten_words.size() );
+    for( size_t i = 0; i < orig_words.size(); ++i )
+    {
+      if( orig_words[i] == rewritten_words[i] )
+        continue;
+
+      CAPTURE( orig_words[i] );
+      CAPTURE( rewritten_words[i] );
+      float orig_val = 0.0f, rewritten_val = 0.0f;
+      REQUIRE( SpecUtils::parse_float( orig_words[i].c_str(), orig_words[i].size(), orig_val ) );
+      REQUIRE( SpecUtils::parse_float( rewritten_words[i].c_str(), rewritten_words[i].size(), rewritten_val ) );
+      CHECK( rewritten_val == doctest::Approx( orig_val ).epsilon( 2.5E-7 ) );
+    }//for( loop over words )
+  }//if( rewritten file isnt identical )
+}//TEST_CASE( "ASC write and read back" )
+
+
+TEST_CASE( "ASC record parameters are interpreted like GADRAS" )
+{
+  // The ten values after the timing line are half-life, molecular weight, count multiplier,
+  //  five full range fraction energy calibration coefficients, occupancy, and neutron counts.
+  const string asc = "     8 ECAL 0.00 3000.00 0.00 0.00 0.00\r\n"
+                     "! Record # 1\r\n"
+                     "Foreground Det: Aa1\r\n"
+                     "Some description\r\n"
+                     "Cs137,1uCi\r\n"
+                     "K\r\n"
+                     "01-Feb-2020 01:02:03.45\r\n"
+                     "10.00 12.00 8\r\n"
+                     "0 0 2.000E+00 1.000E+00 1.500E+03 0 0 0 1.000E+00 4.200E+01\r\n"
+                     "1 2 3 4 5 6 7 8\r\n"
+                     "! Record # 2\r\n"
+                     "Background Det: Aa1\r\n"
+                     " \r\n"
+                     " \r\n"
+                     " \r\n"
+                     "\r\n"
+                     "20.00 20.00 8\r\n"
+                     "0 0 0 0 0 0 0 0 -1.000E+00 0\r\n"
+                     "1 1 1 1 1 1 1 1\r\n";
+
+  SpecFile spec;
+  istringstream input( asc );
+  REQUIRE( spec.load_from_asc( input ) );
+  REQUIRE( spec.num_measurements() == 2 );
+
+  // Records stay in file order
+  const shared_ptr<const Measurement> fore = spec.measurement_at_index( 0 );
+  const shared_ptr<const Measurement> back = spec.measurement_at_index( 1 );
+
+  CHECK( fore->title() == "Foreground" );
+  CHECK( fore->detector_name() == "Aa1" );
+  CHECK( fore->source_type() == SourceType::Foreground );
+  CHECK( fore->sample_number() == 1 );
+  CHECK( fore->pcf_tag() == 'K' );
+  CHECK( fore->remarks() == vector<string>{ "Description: Some description", "Source: Cs137,1uCi" } );
+  CHECK( fore->start_time() == SpecUtils::time_from_string( "2020-02-01T01:02:03.45" ) );
+  CHECK( fore->live_time() == 10.0f );
+  CHECK( fore->real_time() == 12.0f );
+  CHECK( fore->gamma_count_sum() == doctest::Approx( 72.0 ) );  // multiplied by two
+  CHECK( fore->occupied() == OccupancyStatus::Occupied );
+  CHECK( fore->contained_neutron() );
+  CHECK( fore->neutron_counts_sum() == doctest::Approx( 42.0 ) );
+  REQUIRE( fore->channel_energies() );
+  CHECK( fore->channel_energies()->back() == doctest::Approx( 1501.0 ) );  // records calibration
+
+  CHECK( back->title() == "Background" );
+  CHECK( back->source_type() == SourceType::Background );
+  CHECK( back->sample_number() == 2 );
+  CHECK( back->pcf_tag() == '\0' );
+  CHECK( back->remarks().empty() );
+  CHECK( SpecUtils::is_special( back->start_time() ) );
+  CHECK( back->gamma_count_sum() == doctest::Approx( 8.0 ) );
+  CHECK( back->occupied() == OccupancyStatus::NotOccupied );
+  CHECK( back->contained_neutron() );
+  CHECK( back->neutron_counts_sum() == 0.0 );
+  REQUIRE( back->channel_energies() );
+  CHECK( back->channel_energies()->back() == doctest::Approx( 3000.0 ) );  // ECAL header calibration
+
+  // GADRAS style detector names ("Det=Aa1"), a comma separated timing line (GADRAS accepts these),
+  //  and values left after the counts, which GADRAS ignores.
+  const string gadras_titles = "8\r\n"
+                               "! Record # 1\r\n"
+                               "Survey 1 Det=Ab2 Foreground @250cm\r\n"
+                               " \r\n \r\n \r\n\r\n"
+                               "10.00, 12.00, 8\r\n"
+                               "0 0 0 0 0 0 0 0 0 0\r\n"
+                               "1 2 3 4 5 6 7 8 9 10\r\n";
+  SpecFile titles;
+  istringstream titles_input( gadras_titles );
+  REQUIRE( titles.load_from_asc( titles_input ) );
+  REQUIRE( titles.num_measurements() == 1 );
+  const shared_ptr<const Measurement> survey = titles.measurement_at_index( 0 );
+  CHECK( survey->detector_name() == "Ab2" );
+  CHECK( survey->title() == "Survey 1 Foreground @250cm" );
+  CHECK( survey->source_type() == SourceType::Foreground );
+  CHECK( survey->live_time() == 10.0f );
+  CHECK( survey->gamma_count_sum() == doctest::Approx( 36.0 ) );
+  CHECK( survey->parse_warnings().size() == 1 );
+}//TEST_CASE( "ASC record parameters are interpreted like GADRAS" )
+
+
+TEST_CASE( "ASC titles keep the source type and detector name" )
+{
+  auto cal = make_shared<EnergyCalibration>();
+  cal->set_full_range_fraction( 64, { 0.0f, 3000.0f }, {} );
+
+  SpecFile spec;
+  const vector<pair<string,SourceType>> titles = {
+    { string( 140, 'x' ), SourceType::Background },                  // source type survives truncation
+    { "Recalibrated item", SourceType::Foreground },                 // "Calib" wins when read back
+    { "Cs137 Det: 7", SourceType::Foreground },                      // detector name is replaced
+    { string( 110, 'z' ) + " Background", SourceType::Background }   // source word isnt cut off
+  };
+  for( size_t i = 0; i < titles.size(); ++i )
+  {
+    auto m = make_shared<Measurement>();
+    m->set_gamma_counts( make_shared<vector<float>>( 64, 1.0f ), 1.0f, 1.0f );
+    m->set_energy_calibration( cal );
+    m->set_title( titles[i].first );
+    m->set_source_type( titles[i].second );
+    m->set_detector_name( "Det " + std::to_string(i) );
+    m->set_sample_number( 1 );
+    spec.add_measurement( m, false );
+  }
+  spec.cleanup_after_load( SpecFile::DontChangeOrReorderSamples );
+
+  stringstream strm;
+  REQUIRE( spec.write_asc( strm ) );
+
+  // GADRAS only sees "Det=" in the first 64 characters, so it goes first for long titles
+  const string asc = strm.str();
+  CHECK( asc.find( "\r\nDet=Det_0 xxxx" ) != string::npos );
+  CHECK( asc.find( "\r\nCs137 Foreground Det=Det_2\r\n" ) != string::npos );
+
+  SpecFile reread;
+  REQUIRE( reread.load_from_asc( strm ) );
+  REQUIRE( reread.num_measurements() == 4 );
+
+  const shared_ptr<const Measurement> first = reread.measurement_at_index( 0 );
+  CHECK( first->source_type() == SourceType::Background );
+  CHECK( first->detector_name() == "Det_0" );
+  CHECK( SpecUtils::starts_with( first->title(), "xxxx" ) );
+  CHECK( first->title().size() < 128 );
+
+  CHECK( reread.measurement_at_index( 1 )->title() == "Recalibrated item" );
+  CHECK( reread.measurement_at_index( 1 )->source_type() == SourceType::Calibration );
+
+  CHECK( reread.measurement_at_index( 2 )->title() == "Cs137 Foreground" );
+  CHECK( reread.measurement_at_index( 2 )->detector_name() == "Det_2" );
+
+  const shared_ptr<const Measurement> last = reread.measurement_at_index( 3 );
+  CHECK( last->source_type() == SourceType::Background );
+  CHECK( last->detector_name() == "Det_3" );
+  CHECK( SpecUtils::istarts_with( last->title(), "zzzz" ) );
+}//TEST_CASE( "ASC titles keep the source type and detector name" )
+
+
+TEST_CASE( "ASC records keep their samples" )
+{
+  const auto make_asc = []( const vector<pair<string,string>> &title_dates ) -> string {
+    string asc = "8\r\n";
+    for( size_t i = 0; i < title_dates.size(); ++i )
+      asc += "! Record # " + std::to_string(i + 1) + "\r\n" + title_dates[i].first + "\r\n \r\n \r\n \r\n"
+             + title_dates[i].second + "\r\n1.00 1.00 8\r\n0 0 0 0 0 0 0 0 0 0\r\n1 1 1 1 1 1 1 1\r\n";
+    return asc;
+  };
+
+  const auto load = []( const string &asc ) -> vector<pair<int,string>> {
+    SpecFile spec;
+    istringstream input( asc );
+    REQUIRE( spec.load_from_asc( input ) );
+    vector<pair<int,string>> samples_dets;
+    for( const auto &m : spec.measurements() )
+      samples_dets.emplace_back( m->sample_number(), m->detector_name() + ":" + m->title() );
+    return samples_dets;
+  };
+
+  // GADRAS inject style: the background record doesnt name a detector
+  CHECK( load( make_asc( { {"Background", ""}, {"Foreground Det=Aa1", ""} } ) )
+         == vector<pair<int,string>>{ {1, "Aa1:Background"}, {2, "Aa1:Foreground"} } );
+
+  CHECK( load( make_asc( { {"Background", ""}, {"Foreground Det=Aa1", ""}, {"Foreground Det=Ba1", ""} } ) )
+         == vector<pair<int,string>>{ {1, ":Background"}, {2, "Aa1:Foreground"}, {2, "Ba1:Foreground"} } );
+
+  // Detectors of a sample with different start times stay in their sample, ordered by detector
+  CHECK( load( make_asc( { {"Foreground Det=Ba1", "01-Feb-2020 01:00:05.00"},
+                           {"Foreground Det=Aa1", "01-Feb-2020 01:00:06.00"},
+                           {"Background Det=Ba1", "01-Feb-2020 00:00:00.00"},
+                           {"Background Det=Aa1", "01-Feb-2020 00:00:01.00"} } ) )
+         == vector<pair<int,string>>{ {1, "Aa1:Foreground"}, {1, "Ba1:Foreground"},
+                                      {2, "Aa1:Background"}, {2, "Ba1:Background"} } );
+
+  // Neutron counts of a measurement without gamma data go into its samples gamma record
+  auto cal = make_shared<EnergyCalibration>();
+  cal->set_full_range_fraction( 64, { 0.0f, 3000.0f }, {} );
+  auto gamma = make_shared<Measurement>();
+  gamma->set_gamma_counts( make_shared<vector<float>>( 64, 1.0f ), 1.0f, 1.0f );
+  gamma->set_energy_calibration( cal );
+  gamma->set_detector_name( "Aa1" );
+  auto neutron = make_shared<Measurement>();
+  neutron->set_neutron_counts( { 123.0f }, 1.0f );
+  neutron->set_detector_name( "Aa1N" );
+
+  SpecFile spec;
+  spec.add_measurement( gamma, false );
+  spec.add_measurement( neutron, false );
+  spec.cleanup_after_load( SpecFile::DontChangeOrReorderSamples );
+
+  stringstream strm;
+  REQUIRE( spec.write_asc( strm ) );
+  SpecFile reread;
+  REQUIRE( reread.load_from_asc( strm ) );
+  REQUIRE( reread.num_measurements() == 1 );
+  CHECK( reread.measurement_at_index( 0 )->contained_neutron() );
+  CHECK( reread.measurement_at_index( 0 )->neutron_counts_sum() == doctest::Approx( 123.0 ) );
+}//TEST_CASE( "ASC records keep their samples" )
 
 
 TEST_CASE( "IEC declarations are bounded and match retained channel data" )

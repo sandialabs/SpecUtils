@@ -23,8 +23,10 @@
 #include <stddef.h>
 
 #include <chrono>
+#include <cassert>
 #include <cstdint>
 #include <sstream>
+#include <iostream>
 
 #include "fuzz_interface.h"
 #include "SpecUtils/SpecFile.h"

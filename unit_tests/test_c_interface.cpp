@@ -56,12 +56,20 @@ int main(int argc, char** argv)
 //  tests might be run from.  Tries a few candidate files since not every checkout has the same data.
 static std::string find_test_spectrum_file()
 {
+  // Accept "--indir <dir>", or "--indir=<dir>" (which is how CMake passes it, with escaped quotes)
   std::string indir;
-  for( size_t i = 1; (i + 1) < g_cl_args.size(); ++i )
+  for( size_t i = 1; i < g_cl_args.size(); ++i )
   {
-    if( g_cl_args[i] == std::string("--indir") )
+    if( (g_cl_args[i] == "--indir") && ((i + 1) < g_cl_args.size()) )
       indir = g_cl_args[i+1];
+    else if( g_cl_args[i].compare( 0, 8, "--indir=" ) == 0 )
+      indir = g_cl_args[i].substr( 8 );
   }
+
+  while( !indir.empty() && ((indir.front() == '"') || (indir.front() == '\\')) )
+    indir.erase( 0, 1 );
+  while( !indir.empty() && ((indir.back() == '"') || (indir.back() == '\\')) )
+    indir.pop_back();
 
   const std::string potential_input_paths[] = {
     indir,

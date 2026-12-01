@@ -145,6 +145,9 @@ static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsCn
 static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsTka) 
               == static_cast<int>(SpecUtils::SaveSpectrumAsType::Tka),
               "SpecUtils_SaveSpectrumAsType needs updating" );
+static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsAsc)
+              == static_cast<int>(SpecUtils::SaveSpectrumAsType::Asc),
+              "SpecUtils_SaveSpectrumAsType needs updating" );
 
 #if( SpecUtils_ENABLE_D3_CHART )
 static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsHtmlD3) 

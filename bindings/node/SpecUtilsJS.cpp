@@ -1382,6 +1382,8 @@ Napi::Value SpecFile::write_to_file(const Napi::CallbackInfo& info)
     type = SpecUtils::SaveSpectrumAsType::Cnf;
   else if( format == "TKA" )
     type = SpecUtils::SaveSpectrumAsType::Tka;
+  else if( format == "ASC" )
+    type = SpecUtils::SaveSpectrumAsType::Asc;
   else if( format == "PCF" )
     type = SpecUtils::SaveSpectrumAsType::Pcf;
   else if( format == "N42-2006" )

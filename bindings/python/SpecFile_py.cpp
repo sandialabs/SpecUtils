@@ -1871,6 +1871,7 @@ py::enum_<SpecUtils::SaveSpectrumAsType>(m, "SaveSpectrumAsType")
     .value("SpeIaea", SpecUtils::SaveSpectrumAsType::SpeIaea)
     .value("Cnf", SpecUtils::SaveSpectrumAsType::Cnf)
     .value("Tka", SpecUtils::SaveSpectrumAsType::Tka)
+    .value("Asc", SpecUtils::SaveSpectrumAsType::Asc)
 #if( SpecUtils_ENABLE_D3_CHART )
     .value("HtmlD3", SpecUtils::SaveSpectrumAsType::HtmlD3)
 #endif

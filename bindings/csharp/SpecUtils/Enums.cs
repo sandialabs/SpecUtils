@@ -61,17 +61,18 @@ public enum SaveSpectrumAsType
     SpeIaea = 11,
     Cnf = 12,
     Tka = 13,
+    Asc = 14,
 
     /// <summary>Requires SpecUtils_ENABLE_D3_CHART compile flag.</summary>
-    HtmlD3 = 14,
+    HtmlD3 = 15,
 
     /// <summary>Requires SpecUtils_INJA_TEMPLATES compile flag.</summary>
-    Template = 15,
+    Template = 16,
 
     /// <summary>Requires SpecUtils_ENABLE_URI_SPECTRA compile flag.</summary>
-    Uri = 16,
+    Uri = 17,
 
-    NumTypes = 17
+    NumTypes = 18
 }
 
 /// <summary>

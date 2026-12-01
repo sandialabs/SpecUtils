@@ -23,6 +23,7 @@ public enum SaveSpectrumAsType {
     SpeIaea,
     Cnf,
     Tka,
+    Asc,
     HtmlD3,
     Template,
     Uri,

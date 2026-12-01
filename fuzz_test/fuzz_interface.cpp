@@ -84,6 +84,7 @@ void test_write_output( const SpecUtils::SpecFile &spec )
       case SaveSpectrumAsType::SpeIaea:
       case SaveSpectrumAsType::Cnf:
       case SaveSpectrumAsType::Tka:
+      case SaveSpectrumAsType::Asc:
         break;
   
 #if( SpecUtils_ENABLE_D3_CHART )
@@ -204,7 +205,31 @@ int run_file_parse_fuzz( const uint8_t *data, size_t size )
   {
     SpecUtils::SpecFile spec;
     stringstream strm( datastr, ios_base::in );
-    if( spec.load_from_lsrm_spe( strm ) )
+    if( spec.load_from_spectraline_spe( strm ) )
+      test_write_output( spec );
+  }
+  {
+    SpecUtils::SpecFile spec;
+    stringstream strm( datastr, ios_base::in );
+    if( spec.load_from_spectraline_spex( strm ) )
+      test_write_output( spec );
+  }
+  {
+    SpecUtils::SpecFile spec;
+    stringstream strm( datastr, ios_base::in );
+    if( spec.load_from_spectraline_spef( strm ) )
+      test_write_output( spec );
+  }
+  {
+    SpecUtils::SpecFile spec;
+    stringstream strm( datastr, ios_base::in );
+    if( spec.load_from_spectraline_sps( strm ) )
+      test_write_output( spec );
+  }
+  {
+    SpecUtils::SpecFile spec;
+    stringstream strm( datastr, ios_base::in );
+    if( spec.load_from_spectraline_iec( strm ) )
       test_write_output( spec );
   }
   
@@ -226,6 +251,13 @@ int run_file_parse_fuzz( const uint8_t *data, size_t size )
     SpecUtils::SpecFile spec;
     stringstream strm( datastr, ios_base::in );
     if( spec.load_from_mpa( strm ) )
+      test_write_output( spec );
+  }
+
+  {
+    SpecUtils::SpecFile spec;
+    stringstream strm( datastr, ios_base::in );
+    if( spec.load_from_asc( strm ) )
       test_write_output( spec );
   }
 

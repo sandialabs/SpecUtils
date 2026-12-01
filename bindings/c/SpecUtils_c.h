@@ -145,6 +145,7 @@ enum SpecUtils_SaveSpectrumAsType
   SpecUtils_SaveAsSpeIaea,
   SpecUtils_SaveAsCnf,
   SpecUtils_SaveAsTka,
+  SpecUtils_SaveAsAsc,
     
   #if( SpecUtils_ENABLE_D3_CHART )
   SpecUtils_SaveAsHtmlD3,

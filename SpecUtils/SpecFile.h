@@ -248,7 +248,10 @@ enum class SaveSpectrumAsType : int
   
   /** See #SpecFile::write_tka for details. */
   Tka,
-  
+
+  /** See #SpecFile::write_asc for details. */
+  Asc,
+
 #if( SpecUtils_ENABLE_D3_CHART )
   /** See #SpecFile::write_d3_html for details. */
   HtmlD3,
@@ -1914,6 +1917,7 @@ public:
    more "! Record #" delimited records, and the "<nchan> ECAL ..." header
    (optionally with a PCF-style fixed-width metadata block).  Returns false and
    makes no changes to this SpecFile if the input is not a recognized ASC file.
+   See #write_asc for writing this format.
    */
   bool load_from_asc( std::istream &input );
 
@@ -2197,8 +2201,28 @@ public:
   //  Tries to preserve speed, sample number, foreground/background information
   //  into the title if there is room
   bool write_pcf( std::ostream &ostr ) const;
-  
-  
+
+
+  /** Writes all spectra in this file to the GADRAS ASCII (.asc) format; the textual equivalent of
+   the PCF format, following how GADRAS itself writes it.
+
+   Each spectrum becomes a "! Record # <n>" record holding the title, description and source
+   (from "Description:" and "Source:" remarks), PCF tag character, start time, live and real
+   times, full range fraction energy calibration, occupancy, neutron counts, and channel counts.
+   Titles are limited to 128 characters, and have the source type (e.g., "Background") added if
+   they dont indicate it, and when there are multiple detectors, the detector name (e.g.,
+   "Det=Aa1"), as these are read back from the title.  File level information (UUID, inspection,
+   lane, instrument type/manufacturer/model/ID, location name, etc.) is written to the DNDO block
+   following the header line.
+
+   Lost or approximated: GPS, deviation pairs, analysis results, most remarks, detector names when
+   there is only a single detector, and sample numbers (records are renumbered in file order);
+   lower channel energy calibrations are approximated by a cubic; spectra without gamma channels
+   are skipped.  Numbers are written with as many digits as needed to read back the same value.
+   */
+  bool write_asc( std::ostream &output ) const;
+
+
   //write_2006_N42(...): writes 2006 N42 format, similar to that of Cambio (for
   //  compatibility), but tries to includes other information like GPS
   //  coordinates, speed, occupied, sample number, etc.

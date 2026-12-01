@@ -118,3 +118,4 @@ loadFn(specFilePtr, '/tmp/input.spc');
 | 11 | SPE (IAEA) | .spe |
 | 12 | CNF (Canberra) | .cnf |
 | 13 | TKA | .tka |
+| 14 | ASC (GADRAS) | .asc |

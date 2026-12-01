@@ -1310,6 +1310,7 @@ const char *suggestedNameEnding( const SaveSpectrumAsType type )
     case SaveSpectrumAsType::SpeIaea:            return "spe";
     case SaveSpectrumAsType::Cnf:                return "cnf";
     case SaveSpectrumAsType::Tka:                return "tka";
+    case SaveSpectrumAsType::Asc:                return "asc";
 #if( SpecUtils_ENABLE_D3_CHART )
     case SaveSpectrumAsType::HtmlD3:             return "html";
 #endif
@@ -1360,6 +1361,7 @@ const char *descriptionText( const SaveSpectrumAsType type )
     case SaveSpectrumAsType::SpeIaea:            return "IAEA SPE";
     case SaveSpectrumAsType::Cnf:                return "CNF";
     case SaveSpectrumAsType::Tka:                return "TKA";
+    case SaveSpectrumAsType::Asc:                return "ASC";
 #if( SpecUtils_ENABLE_D3_CHART )
     case SaveSpectrumAsType::HtmlD3:             return "HTML";
 #endif
@@ -9168,6 +9170,10 @@ void SpecFile::write( std::ostream &strm,
       
     case SaveSpectrumAsType::Tka:
       success = info.write_tka( strm, samples, detectors );
+      break;
+
+    case SaveSpectrumAsType::Asc:
+      success = info.write_asc( strm );
       break;
       
 #if( SpecUtils_ENABLE_D3_CHART )

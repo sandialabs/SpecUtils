@@ -356,7 +356,7 @@ class SpecFile : public Napi::ObjectWrap<SpecFile>
        Second is string giving format to save to, must be one of following:
          "TXT", "CSV", "PCF", "N42-2006", N42-2012", "CHN", "SPC-int",
          "SPC" (or equiv "SPC-float"), "SPC-ascii", "GR130v0", "GR135v2",
-         "SPE" (or equiv "IAEA"), "HTML".
+         "SPE" (or equiv "IAEA"), "CNF", "TKA", "ASC", "HTML".
    
    ToDo: specify file format as an enum
    ToDo: Add additional argument to allow filtering which measurements get saved....
