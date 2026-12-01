@@ -56,6 +56,19 @@
 
 using namespace std;
 
+namespace
+{
+  /** Genie 2000 is Windows-only, and stores text in the system code page; for Western European
+   languages that is Windows-1252 (e.g., "configuraci\xF3n" from a Spanish system).  So text that
+   isnt valid UTF-8 is converted from Windows-1252, and text that is (including ASCII) is unchanged.
+   */
+  string cnf_text_to_utf8( const string &text )
+  {
+    return SpecUtils::cp1252_to_utf8( text );
+  }
+}//namespace
+
+
 namespace SpecUtils
 {
 bool SpecFile::load_cnf_file( const std::string &filename )
@@ -86,7 +99,7 @@ void SpecFile::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
   // get the sample ID
   try
   {
-    const string sampleid = SpecUtils::trim_copy( reader.GetSampleTitle() );
+    const string sampleid = SpecUtils::trim_copy( cnf_text_to_utf8( reader.GetSampleTitle() ) );
     meas->title_ = sampleid;
     if( sampleid.size() )
       meas->remarks_.push_back( "Sample ID: " + sampleid );
@@ -171,15 +184,15 @@ void SpecFile::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     const CAMInputOutput::DetInfo &det_info = reader.GetDetectorInfo();
 
     if( det_info.MCAType.size() )
-      remarks_.push_back( "MCA Type: " + SpecUtils::trim_copy(det_info.MCAType) );
+      remarks_.push_back( "MCA Type: " + SpecUtils::trim_copy( cnf_text_to_utf8(det_info.MCAType) ) );
 
     if( det_info.Type.size() )
-      remarks_.push_back( "Detector Type: " + det_info.Type );
+      remarks_.push_back( "Detector Type: " + cnf_text_to_utf8(det_info.Type) );
 
     if( !det_info.SerialNo.empty() )
-      instrument_id_ = SpecUtils::trim_copy( det_info.SerialNo );
+      instrument_id_ = SpecUtils::trim_copy( cnf_text_to_utf8(det_info.SerialNo) );
 
-    det_name = SpecUtils::trim_copy( det_info.Name );
+    det_name = SpecUtils::trim_copy( cnf_text_to_utf8(det_info.Name) );
     if( !det_name.empty() )
       meas->detector_name_ = det_name;
   }catch( std::exception & )
@@ -214,6 +227,9 @@ void SpecFile::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     if( reader.GetSampleStrings( sample_id, sample_type, sample_units,
                                   sample_geometry, user_name, sample_desc ) )
     {
+      for( string *str : {&sample_id, &sample_type, &sample_units, &sample_geometry, &user_name, &sample_desc} )
+        *str = cnf_text_to_utf8( *str );
+
       if( !sample_id.empty() )
         meas->remarks_.push_back( "Sample Type: " + sample_id );
       if( !sample_type.empty() )
@@ -259,7 +275,7 @@ void SpecFile::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
         if (activity > 1e-6) 
         {
           result.activity_ = activity;
-          result.nuclide_ = SpecUtils::trim_copy( cam_results[i].Name );
+          result.nuclide_ = SpecUtils::trim_copy( cnf_text_to_utf8(cam_results[i].Name) );
           result.real_time_ = meas->real_time_;
           result.detector_ = det_name;
 
@@ -412,7 +428,7 @@ void SpecFile::load_cnf_embedded_files( CAMInputOutput::CAMIO &reader )
       meas->sample_number_ = static_cast<int>( measurements_.size() + 1 );
 
       const string &path = file.originalPath.empty() ? file.memberName : file.originalPath;
-      meas->remarks_.push_back( "Embedded background file: " + path );
+      meas->remarks_.push_back( "Embedded background file: " + cnf_text_to_utf8(path) );
 
       measurements_.push_back( meas );
       ++num_read;
@@ -421,7 +437,7 @@ void SpecFile::load_cnf_embedded_files( CAMInputOutput::CAMIO &reader )
   {
     // We keep any files we did successfully read
     parse_warnings_.push_back( "Failed to read embedded background file"
-                               + (file.memberName.empty() ? string() : (" '" + file.memberName + "'"))
+                               + (file.memberName.empty() ? string() : (" '" + cnf_text_to_utf8(file.memberName) + "'"))
                                + ": " + e.what() );
   }//try / catch
 }//void load_cnf_embedded_files( CAMInputOutput::CAMIO &reader )

@@ -520,8 +520,9 @@ private:
 
     /** The most blocks a CAM file's block directory can describe.
 
-     The directory occupies 0x70 up to the first block at 0x800 in 0x30-byte entries (40 would
-     fit), but `ReadHeader()` only scans 28 - so 28 is the real, round-trippable limit.
+     The directory occupies 0x70 up to the first block at 0x800 in 0x30-byte entries (40 fit,
+     and `ReadHeader()` reads all 40), but SpecUtils versions before 20261130 only read the
+     first 28 - so we keep to 28, for the files we write to be readable by those versions.
      */
     static constexpr size_t sm_max_blocks = 28;
 

@@ -666,9 +666,13 @@ std::multimap<CAMIO::CAMBlock, uint32_t> CAMIO::ReadHeader() {
 
     std::multimap<CAMBlock, uint32_t> blockInfo;
 
-    // Loop through the header section file
-    for (size_t i = 0; i < 28; i++) {
-        size_t headOff = 0x70 + i * 0x30;
+    // Loop through the block directory, which runs from 0x70 up to the first block (at
+    //  `header_size`), so 40 entries fit.  Genie files with 30 entries have been seen (e.g., a
+    //  CNF embedded in another CNF, with its SPEC block as the 30th entry), so scan them all.
+    const size_t first_entry_offset = 0x70;
+    const size_t max_entries = (header_size - first_entry_offset) / block_header_size;
+    for (size_t i = 0; i < max_entries; i++) {
+        const size_t headOff = first_entry_offset + i * block_header_size;
 
         if (headOff + 0x20 > readData->size()) {
             return std::multimap<CAMBlock, uint32_t>();
@@ -1777,10 +1781,11 @@ std::vector<byte_type>& CAMIO::CreateCAMFile() {
 
 
     // The block directory lives between the file header and the first block (0x70 up to 0x800),
-    //  so only 40 entries physically fit - and `ReadHeader()` only ever scans 28 of them.  Past
-    //  that the directory would run into the first block and corrupt it, and `GenerateFile()`'s
-    //  bounds check cannot catch it (it only compares against the whole file's length).  Fail
-    //  loudly rather than write a file that silently loses nuclides.
+    //  so only 40 entries physically fit - and SpecUtils versions before 20261130 only read 28
+    //  of them, so we limit ourselves to 28 (see `sm_max_blocks`).  Past 40 the directory would
+    //  run into the first block and corrupt it, and `GenerateFile()`'s bounds check cannot catch
+    //  it (it only compares against the whole file's length).  Fail loudly rather than write a
+    //  file that silently loses nuclides.
     if( blockList.size() > sm_max_blocks )
       throw std::runtime_error( "CAMIO::CreateCAMFile: too much data - would need "
                                 + std::to_string(blockList.size()) + " blocks, but a CAM file's"

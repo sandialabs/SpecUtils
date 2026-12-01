@@ -1084,6 +1084,57 @@ TEST_CASE( "IEC declarations are bounded and match retained channel data" )
 }
 
 
+TEST_CASE( "PHD #g_Energy calibration does not depend on block order" )
+{
+  // IMS 2.0 doesnt fix the order of the data blocks; e.g., CALIBPHD files have been seen with
+  //  #g_Energy before #g_Spectrum, which used to lose the #g_Energy calibration.
+  const string energy_block = "#g_Energy\n"
+                              "55.0     100.0    0.0\n"
+                              "205.0    400.0    0.0\n"
+                              "305.0    600.0    0.0\n"
+                              "405.0    800.0    0.0\n"
+                              "505.0    1000.0   0.0\n";
+  string spectrum_block = "#g_Spectrum\n1024  512\n";
+  for( size_t channel = 1; channel <= 1024; channel += 5 )
+  {
+    spectrum_block += std::to_string(channel);
+    for( size_t i = 0; (i < 5) && ((channel + i) <= 1024); ++i )
+      spectrum_block += " " + std::to_string( (channel + i) % 7 );
+    spectrum_block += "\n";
+  }
+
+  const string header = "BEGIN IMS2.0\nDATA_TYPE SAMPLEPHD\n"
+                        "#Acquisition\n2026/08/31 17:27:22   100.0      90.0\n";
+
+  for( const bool energy_first : {true, false} )
+  {
+    CAPTURE( energy_first );
+
+    const string contents = header
+                            + (energy_first ? (energy_block + spectrum_block) : (spectrum_block + energy_block))
+                            + "STOP\n";
+    SpecFile file;
+    istringstream input( contents );
+    REQUIRE( file.load_from_phd(input) );
+    REQUIRE( file.measurements().size() == 1 );
+
+    const shared_ptr<const Measurement> meas = file.measurements().front();
+    CHECK( meas->num_gamma_channels() == 1024 );
+    CHECK( meas->real_time() == doctest::Approx(100.0f) );
+    CHECK( meas->live_time() == doctest::Approx(90.0f) );
+    CHECK( meas->parse_warnings().empty() );
+
+    // The #g_Spectrum block alone would give E = 0.5*channel; #g_Energy gives E = 5 + 0.5*channel
+    const shared_ptr<const EnergyCalibration> cal = meas->energy_calibration();
+    REQUIRE( cal );
+    REQUIRE( cal->type() == EnergyCalType::Polynomial );
+    REQUIRE( cal->coefficients().size() >= 2 );
+    CHECK( cal->coefficients()[0] == doctest::Approx(5.0f).epsilon(1.0E-3) );
+    CHECK( cal->coefficients()[1] == doctest::Approx(0.5f).epsilon(1.0E-4) );
+  }
+}//TEST_CASE( "PHD #g_Energy calibration does not depend on block order" )
+
+
 TEST_CASE( "N42-2006 detector descriptions remain XML text" )
 {
   const string indir = get_indir();
@@ -1290,6 +1341,87 @@ TEST_CASE( "CAM spectrum round-trips any number of channels" )
   CHECK( old_spectrum.size() == 1024 );  //Not trimmed to 768, so we get the padding too
   CHECK( vector<uint32_t>( begin(old_spectrum), begin(old_spectrum) + 1000 ) == vector<uint32_t>( 1000, 7 ) );
 }//TEST_CASE( "CAM spectrum round-trips any number of channels" )
+
+
+TEST_CASE( "CAM block directory entries past the 28th are read" )
+{
+  // The block directory (0x70 up to the first block at 0x800) holds 40 entries; Genie files have
+  //  been seen with 30, with the SPEC block as the 30th - which used to be missed, as only the
+  //  first 28 entries were read.  So move the SPEC entry to later slots, and make sure its found.
+  vector<uint32_t> counts( 1024 );
+  for( size_t i = 0; i < counts.size(); ++i )
+    counts[i] = static_cast<uint32_t>( i % 17 );
+
+  CAMInputOutput::CAMIO writer;
+  writer.AddEnergyCalibration( {0.0f, 3.0f} );
+  writer.AddRealTime( 100.0f );
+  writer.AddLiveTime( 99.0f );
+  writer.AddSpectrum( counts );
+  const vector<byte_type> data = writer.CreateCAMFile();
+
+  const uint32_t spec_id = static_cast<uint32_t>( CAMInputOutput::CAMIO::CAMBlock::SPEC );
+  size_t spec_slot = 40;
+  for( size_t i = 0; (spec_slot == 40) && (i < 28); ++i )
+  {
+    uint32_t block_id = 0;
+    memcpy( &block_id, data.data() + 0x70 + i*0x30, sizeof(block_id) );
+    if( block_id == spec_id )
+      spec_slot = i;
+  }
+  REQUIRE( spec_slot < 28 );
+
+  for( const size_t new_slot : {size_t(29), size_t(39)} )
+  {
+    CAPTURE( new_slot );
+
+    vector<byte_type> moved = data;
+    uint32_t block_id = 0;
+    memcpy( &block_id, moved.data() + 0x70 + new_slot*0x30, sizeof(block_id) );
+    REQUIRE( block_id == 0 );  //The writer only uses the first 28 entries
+
+    std::copy( begin(data) + 0x70 + spec_slot*0x30, begin(data) + 0x70 + (spec_slot + 1)*0x30,
+               begin(moved) + 0x70 + new_slot*0x30 );
+    std::fill( begin(moved) + 0x70 + spec_slot*0x30, begin(moved) + 0x70 + (spec_slot + 1)*0x30, byte_type(0) );
+
+    CAMInputOutput::CAMIO reader;
+    reader.ReadFile( moved );
+    REQUIRE_NOTHROW( reader.GetSpectrum() );
+    CHECK( reader.GetSpectrum() == counts );
+
+    SpecFile spec;
+    const string str( begin(moved), end(moved) );
+    std::istringstream strm( str );
+    REQUIRE( spec.load_from_cnf( strm ) );
+    REQUIRE( spec.num_measurements() == 1 );
+    CHECK( spec.measurements()[0]->num_gamma_channels() == counts.size() );
+  }
+}//TEST_CASE( "CAM block directory entries past the 28th are read" )
+
+
+TEST_CASE( "CNF text in Windows-1252 is read as UTF-8" )
+{
+  // Genie 2000 on a Spanish system writes "Fondo bote vacío" as Windows-1252 bytes
+  const auto title_after_reading = []( const string &title ) -> string {
+    CAMInputOutput::CAMIO writer;
+    writer.AddEnergyCalibration( {0.0f, 3.0f} );
+    writer.AddSampleTitle( title );
+    writer.AddSpectrum( vector<uint32_t>( 1024, 1 ) );
+    const vector<byte_type> data = writer.CreateCAMFile();
+
+    SpecFile spec;
+    const string str( begin(data), end(data) );
+    std::istringstream strm( str );
+    REQUIRE( spec.load_from_cnf( strm ) );
+    REQUIRE( spec.num_measurements() == 1 );
+    return spec.measurements()[0]->title();
+  };
+
+  CHECK( title_after_reading( "Fondo bote vac\xEDo" ) == "Fondo bote vac\xC3\xAD" "o" );
+
+  // Text that is already UTF-8 (e.g., written by SpecUtils) is left as-is
+  CHECK( title_after_reading( "Fondo bote vac\xC3\xAD" "o" ) == "Fondo bote vac\xC3\xAD" "o" );
+  CHECK( title_after_reading( "Background" ) == "Background" );
+}//TEST_CASE( "CNF text in Windows-1252 is read as UTF-8" )
 
 #if( SpecUtils_ENABLE_URI_SPECTRA )
 // Returns a minimal CNF holding `counts`, with `embedded_cnf` (if non-empty) ZIP-ed into an

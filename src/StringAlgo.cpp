@@ -159,7 +159,27 @@ namespace
       ++input;
     return input;
   }
-  
+
+#if( SpecUtils_USE_FROM_CHARS || SpecUtils_USE_FAST_FLOAT )
+  /** Returns if the character at `pos` should be skipped when looking for the next number, for the
+   `from_chars` based list parsing: either one of the delimiters " \t\n\r,", or a '+' that begins a
+   number (which `from_chars` doesnt accept), i.e., a '+' followed by a digit or decimal point.
+   */
+  inline bool skip_before_number( const char * const pos, const char * const end )
+  {
+    switch( *pos )
+    {
+      case ' ': case '\t': case '\n': case '\r': case ',':
+        return true;
+      case '+':
+        return ((pos + 1) < end)
+               && (((pos[1] >= '0') && (pos[1] <= '9')) || (pos[1] == '.'));
+      default:
+        return false;
+    }
+  }//skip_before_number(...)
+#endif //#if( SpecUtils_USE_FROM_CHARS || SpecUtils_USE_FAST_FLOAT )
+
 #if( SpecUtils_USE_STRTOD )
   bool split_to_floats_strtod( const char *input, const size_t length,
                               const char * const delims,
@@ -1175,6 +1195,11 @@ namespace SpecUtils
     const char *start = input;
     const char * const end = input + length;
 
+    // `from_chars` doesnt skip leading whitespace, so skip leading delimiters ourselves, to match
+    //  the boost::spirit and strtod implementations.
+    while( (start < end) && skip_before_number(start, end) )
+      ++start;
+
     while( start < end )
     {
       T result;
@@ -1196,27 +1221,13 @@ namespace SpecUtils
       // For most of input `start` will be the character of the next number, but we need to test for this
       if (((*start) < '0') || ((*start) > '9'))
       {
-        // We will allow the delimiters " \t\n\r,"; I'm sure there is a much better way of testing for these
-        while ((start < end)
-          && (((*start) == ' ')
-            || ((*start) == '\t')
-            || ((*start) == '\n')
-            || ((*start) == '\r')
-            || ((*start) == ',')
-            // We want to allow numbers to start with a '+', which from_chars prohibits,
-            // but we also want require the next character to be a number or a decimal,
-            // and also for the '+' to not be the last character
-            || (((*start) == '+') && ((start + 1) < end) && ((((*(start + 1)) >= '0') && ((*(start + 1)) <= '9')) || ((*(start + 1)) == '.')))
-            )
-          )
-        {
+        while( (start < end) && skip_before_number(start, end) )
           ++start;
-        }
       }//if (((*start) < '0') || ((*start) > '9'))
     }//while( start < end )
-    
+
     return true;
-    
+
 #elif( SpecUtils_USE_BOOST_SPIRIT && (BOOST_VERSION >= 104500) )
     namespace qi = boost::spirit::qi;
     
@@ -1322,6 +1333,11 @@ namespace SpecUtils
      const char *start = input;
      const char *end = input + length;
 
+     // `from_chars` doesnt skip leading whitespace, so skip leading delimiters ourselves, to match
+     //  the boost::spirit and strtod implementations (e.g., for "<channels> 0 0 12 ...</channels>").
+     while( (start < end) && skip_before_number(start, end) )
+       ++start;
+
      while( start < end )
      {
        float result;
@@ -1353,22 +1369,8 @@ namespace SpecUtils
        // For most of input `start` will be the character of the next number, but we need to test for this
        if (((*start) < '0') || ((*start) > '9'))
        {
-         // We will allow the delimiters " \t\n\r,"; I'm sure there is a much better way of testing for these
-         while ((start < end)
-           && (((*start) == ' ')
-             || ((*start) == '\t')
-             || ((*start) == '\n')
-             || ((*start) == '\r')
-             || ((*start) == ',')
-             // We want to allow numbers to start with a '+', which from_chars prohibits, 
-             // but we also want require the next character to be a number or a decimal, 
-             // and also for the '+' to not be the last character 
-             || (((*start) == '+') && ((start + 1) < end) && ((((*(start + 1)) >= '0') && ((*(start + 1)) <= '9')) || ((*(start + 1)) == '.')))
-             )
-           )
-         {
+         while( (start < end) && skip_before_number(start, end) )
            ++start;
-         }
        }//if (((*start) < '0') || ((*start) > '9'))
      }//while( start < end )
      
@@ -1807,6 +1809,42 @@ std::string cp1251_to_utf8( const std::string &src )
   }
   return out;
 }//std::string cp1251_to_utf8( const std::string &src )
+
+
+std::string cp1252_to_utf8( const std::string &src )
+{
+  // Windows-1252 matches ISO-8859-1 (and so Unicode) for 0xA0-0xFF; it only differs for 0x80-0x9F,
+  //  where 0xFFFF marks the five undefined bytes.
+  static const uint16_t kCp1252_80_9F[32] = {
+    0x20AC, 0xFFFF, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, // 80-87
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFF, 0x017D, 0xFFFF, // 88-8F
+    0xFFFF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, // 90-97
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFF, 0x017E, 0x0178, // 98-9F
+  };
+
+  // Text that is already valid UTF-8 is left alone; see notes in `cp1251_to_utf8(...)`.
+  if( valid_utf8( src.data(), src.size() ) )
+    return src;
+
+  std::string out;
+  out.reserve( src.size() + src.size()/4 );
+  for( const unsigned char b : src )
+  {
+    if( b < 0x80 )
+    {
+      out.push_back( static_cast<char>(b) );
+    }else if( b < 0xA0 )
+    {
+      const uint16_t cp = kCp1252_80_9F[b - 0x80];
+      append_utf8_codepoint( out, (cp == 0xFFFF) ? 0xFFFD : cp );
+    }else
+    {
+      append_utf8_codepoint( out, b );
+    }
+  }//for( const unsigned char b : src )
+
+  return out;
+}//std::string cp1252_to_utf8( const std::string &src )
 
 
 std::string convert_from_utf16_to_utf8(const std::wstring &winput)

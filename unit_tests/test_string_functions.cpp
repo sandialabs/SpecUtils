@@ -906,3 +906,26 @@ TEST_CASE( "testCp1251ToUtf8" )
   // cp1251 0xC0 -> U+0410 (Cyrillic capital A) -> UTF-8 0xD0 0x90.
   CHECK_EQ( cp1251_to_utf8( "\xC0" ), std::string("\xD0\x90") );
 }//TEST_CASE( "testCp1251ToUtf8" )
+
+
+TEST_CASE( "testCp1252ToUtf8" )
+{
+  using namespace SpecUtils;
+
+  // Spanish text from a Genie 2000 CNF: "configuración", "días" in Windows-1252
+  CHECK_EQ( cp1252_to_utf8( "configuraci\xF3n" ), std::string("configuraci\xC3\xB3n") );
+  CHECK_EQ( cp1252_to_utf8( "7 d\xED" "as" ), std::string("7 d\xC3\xAD" "as") );
+
+  // 0x80-0x9F differ from ISO-8859-1: 0x80 is the Euro sign, 0x93/0x94 curly quotes
+  CHECK_EQ( cp1252_to_utf8( "\x80" "5" ), std::string("\xE2\x82\xAC" "5") );
+  CHECK_EQ( cp1252_to_utf8( "\x93" "a" "\x94" ), std::string("\xE2\x80\x9C" "a" "\xE2\x80\x9D") );
+
+  // The five undefined bytes become U+FFFD
+  CHECK_EQ( cp1252_to_utf8( "\x81" ), std::string("\xEF\xBF\xBD") );
+
+  // Valid UTF-8, including ASCII, and empty strings are unchanged
+  CHECK_EQ( cp1252_to_utf8( "configuraci\xC3\xB3n" ), std::string("configuraci\xC3\xB3n") );
+  CHECK_EQ( cp1252_to_utf8( "\xE2\x82\xAC" ), std::string("\xE2\x82\xAC") );
+  CHECK_EQ( cp1252_to_utf8( "Detector 1" ), std::string("Detector 1") );
+  CHECK_EQ( cp1252_to_utf8( std::string() ), std::string() );
+}//TEST_CASE( "testCp1252ToUtf8" )
