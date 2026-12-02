@@ -26,6 +26,7 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 #include <stdexcept>
 
 
@@ -92,13 +93,20 @@ bool SpecFile::load_from_tka( std::istream &input )
     
     //ToDo: check UTF16 ByteOrderMarker [0xFF,0xFE] as first two bytes.
     
-    auto get_next_number = [&input]( float &val ) -> int {
+    // Georadis .spc files are TKA-like, but have a final line of four values with decimal commas,
+    //  e.g. "6,39 0,000000 3,000000 0,000000", where the first and third values are the energy
+    //  offset and gain (meaning of the second and fourth is unknown).  Times are in milliseconds for
+    //  files exported by "Geoview" (e.g., from a RT-30 hand-held), but in microseconds for files
+    //  exported by "LabCenter" (e.g., from a RT-50 laboratory spectrometer).
+    string georadis_line;
+    
+    auto get_next_number = [&input,&georadis_line]( float &val ) -> int {
       const size_t max_len = 128;
       string line;
       if( !SpecUtils::safe_get_line( input, line, max_len ) )
         return -1;
       
-      if( line.length() > 32 )
+      if( line.length() > 64 )
         throw runtime_error( "Invalid line length" );
       
       SpecUtils::trim(line);
@@ -106,7 +114,15 @@ bool SpecFile::load_from_tka( std::istream &input )
         return 0;
       
       if( line.find_first_not_of("+-.0123456789Ee") != string::npos )
-        throw runtime_error( "Invalid char" );
+      {
+        if( line.find_first_not_of("+-.,0123456789 \t") != string::npos )
+          throw runtime_error( "Invalid char" );
+        georadis_line = line;
+        return 2;
+      }
+      
+      if( line.length() > 32 )
+        throw runtime_error( "Invalid line length" );
       
       if( !(stringstream(line) >> val) )
         throw runtime_error( "Failed to convert '" + line + "' into number" );
@@ -119,18 +135,15 @@ bool SpecFile::load_from_tka( std::istream &input )
     
     while( (rval = get_next_number(livetime)) != 1 )
     {
-      if( rval <= -1 )
+      if( rval != 0 )
         throw runtime_error( "unexpected end of file" );
     }
     
     while( (rval = get_next_number(realtime)) != 1 )
     {
-      if( rval <= -1 )
+      if( rval != 0 )
         throw runtime_error( "unexpected end of file" );
     }
-    
-    if( livetime > (realtime+FLT_EPSILON) || livetime<0.0f || realtime<0.0f || livetime>2592000.0f || realtime>2592000.0f )
-      throw runtime_error( "Livetime or realtime invalid" );
     
     // There is a .JAC file format that is almost the same as .tka files, but the third line
     //  is a date time, like "2023-02-18 14:10:08".  So we'll check for this third line
@@ -155,6 +168,9 @@ bool SpecFile::load_from_tka( std::istream &input )
     auto channel_counts = make_shared<vector<float>>();
     while( (rval = get_next_number(dummy)) >= 0 )
     {
+      if( rval == 2 )
+        break;
+      
       if( rval == 1 )
       {
         countssum += dummy;
@@ -165,6 +181,46 @@ bool SpecFile::load_from_tka( std::istream &input )
     if( channel_counts->size() < 16 )
       throw runtime_error( "Not enough counts" );
     
+    // For Georadis, require exactly four calibration values to be the last non-empty line.
+    vector<float> georadis_cal;
+    vector<string> warnings;
+    if( rval == 2 )
+    {
+      if( !SpecUtils::is_special( start_time ) )
+        throw runtime_error( "Unexpected date in Georadis file" );
+      
+      SpecUtils::ireplace_all( georadis_line, ",", "." );
+      SpecUtils::split_to_floats( georadis_line, georadis_cal );
+      if( (georadis_cal.size() != 4) || (georadis_cal[2] <= 0.0f) )
+        throw runtime_error( "Invalid Georadis calibration line" );
+      
+      while( (rval = get_next_number(dummy)) == 0 )
+      {
+      }
+      if( rval != -1 )
+        throw runtime_error( "Unexpected content after Georadis calibration line" );
+      
+      // There is no indication of which software wrote the file, so we'll take times that would be
+      //  over 4 hours if milliseconds (implausible for a hand-held measurement) to be microseconds;
+      //  this would only get LabCenter measurements shorter than ~14 seconds wrong.
+      const bool microseconds = (std::max(livetime, realtime) > 4.0f*3600.0f*1000.0f);
+      const float to_seconds = (microseconds ? 1.0E-6f : 1.0E-3f);
+      livetime *= to_seconds;
+      realtime *= to_seconds;
+      if( microseconds )
+        warnings.push_back( "The times were taken to be in microseconds (as for Georadis LabCenter"
+                            " exports), since as milliseconds they would be implausibly long." );
+    }//if( rval == 2 )
+    
+    if( livetime<0.0f || realtime<0.0f || livetime>2592000.0f || realtime>2592000.0f )
+      throw runtime_error( "Livetime or realtime invalid" );
+    
+    // Live time cant exceed real time, so if the first value is larger, the times must be in the
+    //  other order (e.g., the IAEA 1995 test spectrum "ADD1N100" has 2020 then 1995).
+    const bool swapped_times = (livetime > (realtime + FLT_EPSILON));
+    if( swapped_times )
+      std::swap( livetime, realtime );
+    
     auto meas = make_shared<Measurement>();
     
     meas->real_time_ = realtime;
@@ -172,7 +228,31 @@ bool SpecFile::load_from_tka( std::istream &input )
     meas->gamma_count_sum_ = countssum;
     meas->gamma_counts_ = channel_counts;
     meas->start_time_ = start_time;
+    meas->parse_warnings_.insert( end(meas->parse_warnings_), begin(warnings), end(warnings) );
+    if( swapped_times )
+      meas->parse_warnings_.push_back( "The first time in the file was larger than the second, so"
+                                       " it was taken as the real time, and the second as the live"
+                                       " time (instead of live time, then real time)." );
     
+    if( !georadis_cal.empty() )
+    {
+      manufacturer_ = "Georadis";
+      try
+      {
+        auto cal = make_shared<EnergyCalibration>();
+        cal->set_polynomial( channel_counts->size(), {georadis_cal[0], georadis_cal[2]}, {} );
+        meas->energy_calibration_ = cal;
+      }catch( std::exception &e )
+      {
+        meas->parse_warnings_.push_back( "Invalid energy calibration: " + string(e.what()) );
+      }
+      
+      if( (georadis_cal[1] != 0.0f) || (georadis_cal[3] != 0.0f) )
+        meas->parse_warnings_.push_back( "The second and fourth values of the calibration line"
+                                         " were non-zero, but their meaning is unknown, so they"
+                                         " were ignored." );
+    }//if( !georadis_cal.empty() )
+
     measurements_.push_back( meas );
     
     cleanup_after_load();

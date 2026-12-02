@@ -1017,6 +1017,21 @@ namespace
     //  ("Background", "Survey<index>"), rather than the sample number, so the <Spectrum> and
     //  <GrossCounts> ids are written with the sample number, since that is where it's read from.
 
+
+/** Returns if `m` should be written under a <RadMeasurement> element of a N42-2012 file: non-derived
+ data, as well as detectors that are just the sum of other detectors in the same sample (which are
+ marked by a "-DetSum" ending of the <Spectrum> "id"), since these share sample numbers with the
+ non-derived data, which <DerivedData> elements may not preserve.
+ */
+bool is_written_as_rad_measurement( const SpecUtils::Measurement &m )
+{
+  typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+  const uint32_t det_sum = static_cast<uint32_t>(DerivedProps::IsDerived)
+                           | static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors);
+  const uint32_t props = m.derived_data_properties();
+  return !props || (props == det_sum);
+}//bool is_written_as_rad_measurement( const SpecUtils::Measurement &m )
+
 void add_spectra_to_measurement_node_in_2012_N42_xml( ::rapidxml::xml_node<char> *RadMeasurement,
                   const std::vector< std::shared_ptr<const SpecUtils::Measurement> > measurements,
                   const std::vector<size_t> calibids,
@@ -1203,7 +1218,7 @@ void add_spectra_to_measurement_node_in_2012_N42_xml( ::rapidxml::xml_node<char>
           return (m->derived_data_properties() & static_cast<DerivedProps_t>(p));
         };//check_bit
         
-        //Note: these next four strings are detected in #N42DecodeHelper2012::set_deriv_data and
+        //Note: these strings are detected in #N42DecodeHelper2012::set_deriv_data and
         //      #SpecFile::create_2012_N42_xml as well, so if you alter these strings, change them
         //      there as well
         
@@ -1218,6 +1233,9 @@ void add_spectra_to_measurement_node_in_2012_N42_xml( ::rapidxml::xml_node<char>
         
         if( check_bit(DerivedProps::BackgroundSubtracted) )
           spec_idstr += "-BGSub";
+        
+        if( check_bit(DerivedProps::SumOfOtherDetectors) )
+          spec_idstr += "-DetSum";
       }//if( m->derived_data_properties_ )
       
       
@@ -3338,10 +3356,15 @@ public:
     set_bit( DerivedProps::IsDerived );
     
     
-    if( icontains( dd_id, "MeasureSum" )
-        || icontains( spec_id, "SumGamma" )
-        || icontains( dd_id, "SumData" )
-        || icontains( spec_id, "SumSpectrum" ) )
+    // SpecUtils written IDs may be like "Sample1-DetSumSpectrum-DetSum", which shouldnt match "SumSpectrum"
+    string sum_dd_id = dd_id, sum_spec_id = spec_id;
+    SpecUtils::ireplace_all( sum_dd_id, "-DetSum", "" );
+    SpecUtils::ireplace_all( sum_spec_id, "-DetSum", "" );
+    
+    if( icontains( sum_dd_id, "MeasureSum" )
+        || icontains( sum_spec_id, "SumGamma" )
+        || icontains( sum_dd_id, "SumData" )
+        || icontains( sum_spec_id, "SumSpectrum" ) )
     {
       set_bit( DerivedProps::ItemOfInterestSum );
     }
@@ -3365,6 +3388,9 @@ public:
     if( icontains( dd_id, "BGSub" ) || icontains( spec_id, "BGSub" ) )
       set_bit( DerivedProps::BackgroundSubtracted );
     
+    if( icontains( dd_id, "-DetSum" ) || icontains( spec_id, "-DetSum" ) )
+      set_bit( DerivedProps::SumOfOtherDetectors );
+    
     if( (icontains( dd_id, "background" ) || icontains( spec_id, "background" )
          || icontains( dd_id, "BGGamma" ) || icontains( spec_id, "BGGamma" ))
         && !(icontains( dd_id, "sub" ) || icontains( spec_id, "sub" )) )
@@ -3377,7 +3403,37 @@ public:
     //   have any of the strings we write to attribute values of <DerivedData> (e.g., "-MeasureSum",
     //   "-Analysis", "-Processed", "-BGSub" - see #SpecFile::create_2012_N42_xml and also
     //   #add_spectra_to_measurement_node_in_2012_N42_xml ).
-    if( !icontains(meas->title_, dd_id)
+    //  We also wont do this for the generic IDs SpecUtils writes (e.g., "Sample1", with a spectrum
+    //   ID like "Sample1Det5Spectrum"), so files written by SpecUtils read back the same.
+    const auto is_specutils_id = [&dd_id, &spec_id]() -> bool {
+      // Remove the derived-data suffixes SpecUtils may append (see #SpecFile::create_2012_N42_xml)
+      const auto strip_suffixes = []( string id ) -> string {
+        for( const char *suffix : { "-DetSum", "-BGSub", "-Processed", "-Analysis", "-MeasureSum" } )
+        {
+          if( SpecUtils::iends_with( id, suffix ) )
+            id = id.substr( 0, id.size() - strlen(suffix) );
+        }
+        return id;
+      };
+      
+      const string base_dd_id = strip_suffixes( dd_id ), base_spec_id = strip_suffixes( spec_id );
+      if( !SpecUtils::starts_with( base_dd_id, "Sample" ) && !SpecUtils::starts_with( base_dd_id, "Survey" ) )
+        return false;
+      
+      const size_t pos = 6;
+      const size_t ndigits = base_dd_id.find_first_not_of( "0123456789", pos );
+      if( ndigits == pos )
+        return false;
+      if( (ndigits != string::npos)
+         && !(SpecUtils::starts_with( base_dd_id.substr(ndigits), "Det" )
+              && (base_dd_id.find_first_not_of( "0123456789", ndigits + 3 ) == string::npos)) )
+        return false;
+      return SpecUtils::starts_with( base_spec_id, base_dd_id.c_str() )
+             && SpecUtils::iends_with( base_spec_id, "Spectrum" );
+    };//is_specutils_id
+    
+    if( !is_specutils_id()
+       && !icontains(meas->title_, dd_id)
        && !icontains(meas->title_, spec_id)
        && !icontains(meas->title_, "Derived Spectrum:")
        && !icontains(meas->title_, "MeasureSum")
@@ -3385,6 +3441,7 @@ public:
        && !icontains(meas->title_, "Analysis")
        && !icontains(meas->title_, "Processed")
        && !icontains(meas->title_, "BGSub")
+       && !icontains(meas->title_, "DetSum")
        && !icontains(meas->title_, "BackgroundMeasure")
        && !icontains(meas->title_, "Gamma StabMeasurement")
        && !icontains(meas->title_, "Gamma Foreground Sum")
@@ -3989,7 +4046,14 @@ public:
             const string spec_id = xml_value_str( xml_first_iattribute(spectrum_node, "id") );
             
             set_deriv_data( meas, dd_id, spec_id );
-          }//if( derived_data )
+          }else if( SpecUtils::iends_with( xml_value_str( xml_first_iattribute(spectrum_node, "id") ), "-DetSum" ) )
+          {
+            // A detector that is the sum of other detectors in the same sample, as written by
+            //  SpecUtils (see #SpecFile::mark_summed_detectors_as_derived and #is_det_sum_meas).
+            typedef Measurement::DerivedDataProperties DerivedProps;
+            meas->derived_data_properties_ |= static_cast<uint32_t>(DerivedProps::IsDerived)
+                                              | static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors);
+          }//if( derived_data ) / else if( sum of other detectors )
           
           spectrum_meas.push_back( meas );
         }//for( loop over "Spectrum" nodes )
@@ -5556,6 +5620,11 @@ namespace SpecUtils
             position_time = time_from_string( xml_value_str(time_element).c_str() );
           
           //const rapidxml::xml_base<char> *delusion_element = xml_first_node_nso(meas_loc, "DelusionOfPrecision", "ray:");
+        }else
+        {
+          // A failed extraction may have partially set values (e.g., "49.65,7.30" gives a
+          //  longitude of 0), so dont use either.
+          latitude = longitude = -999.9;
         }
       }//if( coord_node )
     }//if( meas_loc )
@@ -5564,22 +5633,29 @@ namespace SpecUtils
     //  <Coordinates Time="2017-08-18T10:33:52-04:00">3839.541600 -7714.840200 32</Coordinates>
     //  Which are actuall 38 degrees 39.541600 minutes North, 77 degrees 14.840200 minutes West, and an elevation of 32m
     //  which is 38.659028, -77.247333
-    //  Unfortuanetly I havent yet noticed a solid tell in the file for this besides invalid coordinates
-    if( !SpecUtils::valid_latitude(latitude)
-       && !SpecUtils::valid_longitude(longitude)
-       && (fabs(latitude)>999.99)
-       && (fabs(longitude)>999.99) )
+    //  Unfortuanetly I havent yet noticed a solid tell in the file for this besides invalid coordinates.
+    //  We require a latitude of at least 1000 (i.e., "ddmm.mmmm" with at least 10 degrees), in which
+    //  case longitude must be "dddmm.mmmm" too, even if it happens to also be a valid number of
+    //  degrees (e.g., "718.2799" is 7deg 18.28').  Latitudes between 100 and 1000 are not converted,
+    //  as these are more likely longitude-first decimal degrees (e.g., "-122.4194 37.7749").
+    const auto ddmm_minutes_valid = []( const double v ) -> bool {
+      return (fabs(v) - 100.0*floor(fabs(v)/100.0)) < 60.0;
+    };
+    
+    if( (fabs(latitude) >= 1000.0)
+       && (fabs(longitude) <= 18000.0)
+       && ddmm_minutes_valid(latitude)
+       && ddmm_minutes_valid(longitude) )
     {
-      //As of 20170818 I have only tested this code for a handfull of points in the US
-      //  (all positive latitude, and negative longitude).
+      //Tested with points in the US (positive latitude, negative longitude), and Europe (both positive).
       double lat_deg = floor( fabs(latitude) / 100.0);
       double lon_deg = floor( fabs(longitude) / 100.0);
       
       lat_deg += (fabs(latitude) - 100.0*lat_deg) / 60.0;
       lon_deg += (fabs(longitude) - 100.0*lon_deg) / 60.0;
       
-      lat_deg *= (latitude > 0 ? 1.0 : -1.0);
-      lon_deg *= (longitude > 0 ? 1.0 : -1.0);
+      lat_deg *= (latitude < 0 ? -1.0 : 1.0);
+      lon_deg *= (longitude < 0 ? -1.0 : 1.0);
       
       if( SpecUtils::valid_latitude(lat_deg) && SpecUtils::valid_longitude(lon_deg) )
       {
@@ -6772,6 +6848,7 @@ namespace SpecUtils
       throw runtime_error( "No Measurements found inside ICD1/XML file" );
     
     cleanup_after_load();
+    mark_summed_detectors_as_derived();
   }//bool load_2006_N42_from_doc( rapidxml::xml_node<char> *document_node )
   
   
@@ -7576,7 +7653,7 @@ namespace SpecUtils
         
         sample_meas.erase( std::remove_if( begin(sample_meas), end(sample_meas),
                                           [](shared_ptr<const Measurement> m) -> bool {
-          return m->derived_data_properties_; } ), end(sample_meas) );
+          return !is_written_as_rad_measurement( *m ); } ), end(sample_meas) );
         
         if( sample_meas.empty() )
           continue;
@@ -7707,7 +7784,7 @@ namespace SpecUtils
             return (common_bits & static_cast<DerivedProps_t>(p));
           };//check_bit
           
-          //Note: these next four strings are detected in N42DecodeHelper2012::set_deriv_data(...)
+          //Note: these strings are detected in N42DecodeHelper2012::set_deriv_data(...)
           //      as well, and also added in #add_spectra_to_measurement_node_in_2012_N42_xml,
           //      so if you alter these strings, change them in those places as well (this is to
           //      keep the round-trip from memory -> N42-2012 -> memory matching; brittle, but I
@@ -7725,6 +7802,9 @@ namespace SpecUtils
           
           if( check_bit(DerivedProps::BackgroundSubtracted) )
             id_attrib_val += "-BGSub";
+          
+          if( check_bit(DerivedProps::SumOfOtherDetectors) )
+            id_attrib_val += "-DetSum";
           
           return id_attrib_val;
         };//derived_id_extension_lambda
@@ -7826,7 +7906,7 @@ namespace SpecUtils
       
       for( const auto &m : all_sample_meas )
       {
-        if( !m->derived_data_properties_ )
+        if( is_written_as_rad_measurement( *m ) )
           sample_meas.push_back( m );
         else
           sample_derived_data.push_back( m );
@@ -8875,6 +8955,7 @@ namespace SpecUtils
       cleanup_flags = SpecUtils::SpecFile::ReorderSamplesByTime;
 
     cleanup_after_load( cleanup_flags );
+    mark_summed_detectors_as_derived( cleanup_flags );
   }//bool load_2012_N42_from_doc( rapidxml::xml_node<char> *document_node )
   
   

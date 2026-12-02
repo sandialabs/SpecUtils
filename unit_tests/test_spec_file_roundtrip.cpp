@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -1082,6 +1083,671 @@ TEST_CASE( "IEC declarations are bounded and match retained channel data" )
     CHECK( file.measurements().front()->num_gamma_channels() == maximum );
   }
 }
+
+
+TEST_CASE( "IEC record 1 with an over-long identification" )
+{
+  // A Canberra IEC 1455 export had a 10 character detector name, pushing the ADC, segment, and
+  //  digital offset fields two characters past their fixed columns.
+  ostringstream out;
+  out << "A004        Scionix2x2   1   1     0\r\n"
+      << "A004    298.330000    300.000000  1024\r\n"
+      << "A00413/02/15 10:41:39 13/02/15 10:41:39\r\n"
+      << "A004           -10        1.4959      6.4e-005             0\r\n"
+      << "A004\r\n";
+  for( size_t channel = 0; channel < 1024; channel += 5 )
+    out << "A004" << std::setw(6) << channel << "         1         2         3         4         5\r\n";
+
+  SpecFile file;
+  istringstream input( out.str() );
+  REQUIRE( file.load_from_spectraline_iec( input ) );
+  REQUIRE( file.num_measurements() == 1 );
+  const shared_ptr<const Measurement> meas = file.measurements()[0];
+  CHECK( file.instrument_id() == "Scionix2x2" );
+  CHECK( file.instrument_model().empty() );
+  CHECK( file.manufacturer().empty() );  // IEC 1455 is a generic format, so no manufacturer is assumed
+  CHECK( meas->title() == "Scionix2x2" );
+  CHECK( meas->parse_warnings().empty() );  // the digital offset is zero
+  CHECK( std::count( begin(meas->remarks()), end(meas->remarks()), string("ADC number: 1") ) == 1 );
+  CHECK( meas->num_gamma_channels() == 1024 );
+  CHECK( meas->live_time() == doctest::Approx(298.33f) );
+}//TEST_CASE( "IEC record 1 with an over-long identification" )
+
+
+TEST_CASE( "ARAM energy calibration from the gamma peaks header" )
+{
+  // Without a <Calibration> block, the calibration is fit to the "gamma peaks" line's
+  //  (channel, ?, energy, area, FWHM%) groups; here E = 5 + 4.8*channel.
+  string channels;
+  for( int i = 0; i < 1024; ++i )
+    channels += " " + std::to_string( 10 + (i % 7) );
+
+  const string event = "<event monitor_type=\"ARAM\" start_iso8601=\"2015-09-30T16:53:41.286Z\">\n"
+    "<detectors><gamma type=\"mca\"><sample><channels size=\"1024\" realtime=\"22418\" livetime=\"21675\">"
+    + channels + "</channels></sample></gamma></detectors>\n</event>\n";
+  const string header = "20150930  09:24:12\nDON  Version 2.7.2\n"
+    "gamma peaks 100.0 293.0 485.0 1000.0 8.0  300.0 879.0 1445.0 500.0 6.0  500.0 1466.0 2405.0 100.0 5.0\n";
+
+  const auto calibration = []( const string &contents ) -> vector<float> {
+    SpecFile file;
+    istringstream input( contents );
+    REQUIRE( file.load_from_aram( input ) );
+    REQUIRE( file.num_measurements() == 1 );
+    const shared_ptr<const EnergyCalibration> cal = file.measurements()[0]->energy_calibration();
+    REQUIRE( cal );
+    REQUIRE( cal->type() == EnergyCalType::Polynomial );
+    return cal->coefficients();
+  };
+
+  const vector<float> fit = calibration( header + event );
+  REQUIRE( fit.size() >= 2 );
+  CHECK( fit[0] == doctest::Approx(5.0f).epsilon(1.0E-3) );
+  CHECK( fit[1] == doctest::Approx(4.8f).epsilon(1.0E-4) );
+
+  // A <Calibration> block is used in preference to the header peaks
+  const vector<float> given = calibration( header + event
+    + "<Calibration Type=\"Energy\" ID=\"en\" EnergyUnits=\"keV\">\n<Equation Model=\"Polynomial\">\n"
+      "<Coefficients> 1.0 3.0 </Coefficients>\n</Equation>\n</Calibration>\n" );
+  REQUIRE( given.size() == 2 );
+  CHECK( given[0] == 1.0f );
+  CHECK( given[1] == 3.0f );
+}//TEST_CASE( "ARAM energy calibration from the gamma peaks header" )
+
+
+TEST_CASE( "TKA times in real/live order are swapped" )
+{
+  // TKA files give live time then real time, but some (e.g., the IAEA 1995 test spectrum
+  //  "ADD1N100") have a first value larger than the second, so must be real then live.
+  const auto load_tka = []( const float first, const float second, SpecFile &spec ) -> bool {
+    ostringstream contents;
+    contents << first << "\r\n" << second << "\r\n";
+    for( int i = 0; i < 64; ++i )
+      contents << (i % 5) << "\r\n";
+    istringstream input( contents.str() );
+    return spec.load_from_tka( input );
+  };
+
+  SpecFile normal;
+  REQUIRE( load_tka( 1800.0f, 1816.0f, normal ) );
+  REQUIRE( normal.num_measurements() == 1 );
+  CHECK( normal.measurements()[0]->live_time() == 1800.0f );
+  CHECK( normal.measurements()[0]->real_time() == 1816.0f );
+  CHECK( normal.measurements()[0]->parse_warnings().empty() );
+  CHECK( normal.measurements()[0]->num_gamma_channels() == 64 );
+
+  SpecFile swapped;
+  REQUIRE( load_tka( 2020.0f, 1995.0f, swapped ) );
+  REQUIRE( swapped.num_measurements() == 1 );
+  CHECK( swapped.measurements()[0]->live_time() == 1995.0f );
+  CHECK( swapped.measurements()[0]->real_time() == 2020.0f );
+  CHECK( swapped.measurements()[0]->parse_warnings().size() == 1 );
+}//TEST_CASE( "TKA times in real/live order are swapped" )
+
+
+TEST_CASE( "Georadis TKA-like files" )
+{
+  // Times in milliseconds, and a final line of four values with decimal commas, where the first
+  //  and third are energy offset and gain.
+  const auto make_file = []( const string &last_line ) -> string {
+    string contents = "57378\r\n57517\r\n";
+    for( int i = 0; i < 1024; ++i )
+      contents += std::to_string( (i % 7) ) + "\r\n";
+    return contents + last_line + "\r\n";
+  };
+  
+  SpecFile spec;
+  istringstream input( make_file( "6,39 0,000000 3,000000 0,000000" ) );
+  REQUIRE( spec.load_from_tka( input ) );
+  REQUIRE( spec.num_measurements() == 1 );
+  const shared_ptr<const Measurement> m = spec.measurements()[0];
+  CHECK( m->num_gamma_channels() == 1024 );
+  CHECK( m->live_time() == doctest::Approx(57.378f) );
+  CHECK( m->real_time() == doctest::Approx(57.517f) );
+  CHECK( m->parse_warnings().empty() );
+  CHECK( spec.manufacturer() == "Georadis" );
+  REQUIRE( m->energy_calibration() );
+  REQUIRE( m->energy_calibration()->type() == EnergyCalType::Polynomial );
+  REQUIRE( m->energy_calibration()->coefficients().size() == 2 );
+  CHECK( m->energy_calibration()->coefficients()[0] == doctest::Approx(6.39f) );
+  CHECK( m->energy_calibration()->coefficients()[1] == doctest::Approx(3.0f) );
+  
+  // LabCenter exports (e.g., from an RT-50) have times in microseconds, which we take them to be
+  //  when they would be implausibly long as milliseconds.
+  {
+    string labcenter = make_file( "0,0 0 3 0" );
+    labcenter.replace( 0, labcenter.find( "\r\n0\r\n" ), "583895439\r\n595889557" );
+    SpecFile lab;
+    istringstream lab_input( labcenter );
+    REQUIRE( lab.load_from_tka( lab_input ) );
+    REQUIRE( lab.num_measurements() == 1 );
+    CHECK( lab.measurements()[0]->live_time() == doctest::Approx(583.895439f) );
+    CHECK( lab.measurements()[0]->real_time() == doctest::Approx(595.889557f) );
+    CHECK( lab.measurements()[0]->parse_warnings().size() == 1 );
+  }
+  
+  // Content following the calibration line, or a wrong number of values, isnt accepted
+  SpecFile bad;
+  istringstream trailing( make_file( "6,39 0 3 0\r\n5" ) );
+  CHECK( !bad.load_from_tka( trailing ) );
+  istringstream three_values( make_file( "6,39 3,0 0" ) );
+  CHECK( !bad.load_from_tka( three_values ) );
+  
+  // Plain TKA files have times in seconds
+  SpecFile plain;
+  istringstream plain_input( make_file( "" ) );
+  REQUIRE( plain.load_from_tka( plain_input ) );
+  CHECK( plain.measurements()[0]->live_time() == doctest::Approx(57378.0f) );
+  CHECK( plain.manufacturer().empty() );
+}//TEST_CASE( "Georadis TKA-like files" )
+
+
+TEST_CASE( "N42-2006 Detective GPS in ddmm.mmmm format" )
+{
+  // Some Detective-EX100 give coordinates as "ddmm.mmmm dddmm.mmmm elevation"
+  const auto load_coords = []( const string &coords, SpecFile &spec ) -> bool {
+    string channels;
+    for( int i = 0; i < 64; ++i )
+      channels += std::to_string( i % 5 ) + " ";
+    const string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<N42InstrumentData xmlns=\"http://physics.nist.gov/Divisions/Div846/Gp4/ANSIN4242/2005/ANSIN4242\">\n"
+      "<Measurement>\n"
+      "<InstrumentInformation><Manufacturer>ORTEC</Manufacturer>"
+      "<InstrumentModel>Detective-EX-100</InstrumentModel></InstrumentInformation>\n"
+      "<MeasuredItemInformation><MeasurementLocation>"
+      "<Coordinates Time=\"2014-04-25T10:12:17-04:00\">" + coords + "</Coordinates>"
+      "</MeasurementLocation></MeasuredItemInformation>\n"
+      "<Spectrum Type=\"PHA\"><StartTime>2014-04-25T14:12:16+00:00</StartTime>"
+      "<RealTime>PT301.32S</RealTime><LiveTime>PT283.54S</LiveTime>"
+      "<ChannelData>" + channels + "</ChannelData></Spectrum>\n"
+      "</Measurement>\n"
+      "</N42InstrumentData>\n";
+    istringstream input( xml );
+    return spec.load_from_N42( input ) && (spec.num_measurements() == 1);
+  };
+  
+  const auto check_coords = [&]( const string &coords, const double lat, const double lon ) {
+    CAPTURE( coords );
+    SpecFile spec;
+    REQUIRE( load_coords( coords, spec ) );
+    const shared_ptr<const Measurement> m = spec.measurements()[0];
+    REQUIRE( m->has_gps_info() );
+    CHECK( m->latitude() == doctest::Approx(lat).epsilon(1.0E-7) );
+    CHECK( m->longitude() == doctest::Approx(lon).epsilon(1.0E-7) );
+  };
+  
+  check_coords( "4939.1093 718.2799 460.5", 49.0 + 39.1093/60.0, 7.0 + 18.2799/60.0 );
+  check_coords( "3839.541600 -7714.840200 32", 38.0 + 39.5416/60.0, -(77.0 + 14.8402/60.0) );
+  check_coords( "-3351.0 1512.5", -(33.0 + 51.0/60.0), 15.0 + 12.5/60.0 );
+  check_coords( "49.6518 7.3047 460.5", 49.6518, 7.3047 );  // Normal decimal degrees
+  
+  // Minutes of 60 or more are not ddmm.mmmm, longitude-first decimal degrees shouldnt be taken as
+  //  ddmm.mmmm, and coordinates we cant fully parse shouldnt be used.
+  for( const string coords : { "4979.1093 718.2799", "-122.4194 37.7749", "151.2093 -33.8688",
+                               "120.5 30.25", "4939.1093,718.2799", "49.6518,7.3047", "-999.9 -999.9" } )
+  {
+    CAPTURE( coords );
+    SpecFile invalid;
+    REQUIRE( load_coords( coords, invalid ) );
+    CHECK( !invalid.measurements()[0]->has_gps_info() );
+  }
+}//TEST_CASE( "N42-2006 Detective GPS in ddmm.mmmm format" )
+
+
+TEST_CASE( "RadAssist CSV" )
+{
+  // Full export: channel 0 counts are the live time (in microseconds), and VD1 = VD3 + VD4
+  const int nchannel = 32;
+  string full = "\r\nRadAssist,,5.4.10.0,,July 31, 2014\r\n"
+    "Device Type,, RS-701\r\n"
+    "Device Serial,, 7035,,D\r\n"
+    "Start Time,,UTC1423665601, 02/11/2015,09:40:01\r\n"
+    "End Time,,UTC1423665910, 02/11/2015,09:45:10\r\n"
+    "\r\n"
+    "Spect.An.,Result,VD,1\r\n"
+    "ResultCode,,0\r\n"
+    "IsoCount,,2\r\n"
+    "Idx,IsoID,IsoName, A, SNR, Dose,Category \r\n"
+    "[1],8,Sodium,22,34.00528,8.52322,2\r\n"
+    "[2],25,Cosm,0,7.42749,3.81131,5\r\n"
+    "\r\n"
+    "Field, Unit, VD1, VD2, VD3, VD4\r\n"
+    "AcqTime, Microsec,309999732,0,309999627,309999732,\r\n"
+    "LiveTime, Microsec,309883341,0,309878544,309888756,\r\n"
+    "DetCount, -,2,0,1,1,\r\n"
+    "\r\n"
+    "Linear Spectrum,, " + std::to_string(nchannel) + " ch\r\n"
+    "LinChannel, keV, VD1, VD2, VD3, VD4\r\n"
+    "0, 0,309883341,0,309878544,309888756,\r\n";
+  for( int i = 1; i < nchannel; ++i )
+    full += std::to_string(i) + ", " + std::to_string(3*i) + "," + std::to_string(2*i + (i%3)) + ",0,"
+            + std::to_string(i) + "," + std::to_string(i + (i%3)) + ",\r\n";
+  full += "\r\n\r\nCompressed Spectrum,, 2 ch\r\nCmprChannel, keV, VD1, VD2, VD3, VD4\r\n"
+          "0, 0,309883341,0,309878544,309888756,\r\n1, 3,5,0,2,3,\r\n";
+  
+  SpecFile spec;
+  istringstream full_input( full );
+  REQUIRE( spec.load_from_txt_or_csv( full_input ) );
+  CHECK( spec.manufacturer() == "Radiation Solutions Inc." );
+  CHECK( spec.instrument_model() == "RS-701" );
+  CHECK( spec.instrument_id() == "7035" );
+  CHECK( spec.detector_type() == DetectorType::Rsi701 );
+  REQUIRE( spec.num_measurements() == 4 );
+  
+  typedef std::underlying_type<Measurement::DerivedDataProperties>::type DerivedProps_t;
+  const DerivedProps_t is_derived = static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::IsDerived )
+                                     | static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::SumOfOtherDetectors );
+  for( const shared_ptr<const Measurement> &m : spec.measurements() )
+  {
+    const string &name = m->detector_name();
+    CAPTURE( name );
+    REQUIRE( m->num_gamma_channels() == nchannel );
+    CHECK( m->gamma_counts()->front() == 0.0f );
+    // Local time (the file gives "UTC1423665601", which is 14:40:01 UTC, and "09:40:01" local)
+    CHECK( SpecUtils::to_iso_string( m->start_time() ) == "20150211T094001" );
+    REQUIRE( m->energy_calibration() );
+    CHECK( m->energy_calibration()->type() == EnergyCalType::Polynomial );
+    CHECK( m->energy_calibration()->energy_for_channel(10) == doctest::Approx(30.0) );
+    CHECK( ((m->derived_data_properties() & is_derived) == is_derived) == (name == "VD1") );
+    if( name == "VD1" )
+    {
+      CHECK( m->live_time() == doctest::Approx(309.883341f) );
+      CHECK( m->real_time() == doctest::Approx(309.999732f) );
+      REQUIRE( m->remarks().size() == 1 );
+      CHECK( m->remarks()[0].find( "VD3 + VD4" ) != string::npos );
+    }else
+    {
+      CHECK( m->remarks().empty() );
+    }
+  }//for( loop over measurements )
+  
+  REQUIRE( spec.detectors_analysis() );
+  REQUIRE( spec.detectors_analysis()->results_.size() == 2 );
+  CHECK( spec.detectors_analysis()->results_[0].nuclide_ == "Sodium-22" );
+  CHECK( spec.detectors_analysis()->results_[0].detector_ == "VD1" );
+  CHECK( spec.detectors_analysis()->results_[1].nuclide_ == "Cosm" );
+  
+  // Unexpected non-numeric rows in the per-VD table are skipped
+  {
+    string other = full;
+    const string det_count = "DetCount, -,2,0,1,1,";
+    other.replace( other.find(det_count), det_count.size(), "DetType, -,NaI,,NaI,NaI,\r\n" + det_count );
+    SpecFile with_det_type;
+    istringstream other_input( other );
+    REQUIRE( with_det_type.load_from_txt_or_csv( other_input ) );
+    REQUIRE( with_det_type.num_measurements() == 4 );
+    for( const shared_ptr<const Measurement> &m : with_det_type.measurements() )
+      CHECK( ((m->derived_data_properties() & is_derived) == is_derived) == (m->detector_name() == "VD1") );
+  }
+  
+  // If the per-detector counts dont add up, VD1 isnt taken to be a sum
+  {
+    string other = full;
+    const string det_count = "DetCount, -,2,0,1,1,";
+    other.replace( other.find(det_count), det_count.size(), "DetCount, -,1,0,1,1," );
+    SpecFile not_sum;
+    istringstream other_input( other );
+    REQUIRE( not_sum.load_from_txt_or_csv( other_input ) );
+    for( const shared_ptr<const Measurement> &m : not_sum.measurements() )
+      CHECK( (m->derived_data_properties() & is_derived) == 0 );
+  }
+  
+  // Short export
+  string short_export = "\r\nCh,En[keV],Last Sample,Selection,\r\n0,0.00,999807.0000,327896414.0000,\r\n";
+  for( int i = 1; i < nchannel; ++i )
+    short_export += std::to_string(i) + "," + std::to_string(3*i) + ".00," + std::to_string(i%2)
+                    + ".0000," + std::to_string(10*i) + ".0000,\r\n";
+  SpecFile short_spec;
+  istringstream short_input( short_export );
+  REQUIRE( short_spec.load_from_txt_or_csv( short_input ) );
+  REQUIRE( short_spec.num_measurements() == 2 );
+  CHECK( short_spec.measurements()[0]->title() == "Last Sample" );
+  CHECK( short_spec.measurements()[0]->live_time() == doctest::Approx(0.999807f) );
+  CHECK( short_spec.measurements()[1]->title() == "Selection" );
+  CHECK( short_spec.measurements()[1]->live_time() == doctest::Approx(327.896414f) );
+  CHECK( short_spec.measurements()[1]->gamma_counts()->front() == 0.0f );
+  CHECK( short_spec.measurements()[1]->gamma_count_sum() == doctest::Approx(10.0*nchannel*(nchannel-1)/2) );
+  
+  // Spaces in the header are fine
+  {
+    string spaced = short_export;
+    spaced.replace( spaced.find("Ch,En[keV],Last Sample,Selection,"), 33, "Ch, En[keV], Last Sample, Selection," );
+    SpecFile spaced_spec;
+    istringstream spaced_input( spaced );
+    REQUIRE( spaced_spec.load_from_txt_or_csv( spaced_input ) );
+    CHECK( spaced_spec.manufacturer() == "Radiation Solutions Inc." );
+    CHECK( spaced_spec.measurements()[0]->live_time() == doctest::Approx(0.999807f) );
+  }
+  
+  // A generic "Ch,En[keV],Counts" CSV, whose channel 0 is just counts, isnt taken as RadAssist
+  {
+    string generic = "Ch,En[keV],Counts\r\n";
+    for( int i = 0; i < nchannel; ++i )
+      generic += std::to_string(i) + "," + std::to_string(3*i) + "," + std::to_string(100 + i) + "\r\n";
+    SpecFile generic_spec;
+    istringstream generic_input( generic );
+    REQUIRE( generic_spec.load_from_txt_or_csv( generic_input ) );
+    CHECK( generic_spec.manufacturer() != "Radiation Solutions Inc." );
+    REQUIRE( generic_spec.num_measurements() == 1 );
+    CHECK( generic_spec.measurements()[0]->gamma_counts()->front() == 100.0f );
+  }
+}//TEST_CASE( "RadAssist CSV" )
+
+
+TEST_CASE( "RadAssist CSV sums with many VDs" )
+{
+  // 20 VDs; VD1..VD18 are single detectors with increasing counts, VD19 = VD17 + VD18, and
+  //  VD20 = VD1 + VD2 + VD3.  An all-zero VD isnt a part of anything.
+  const int nvd = 20, nchannel = 64;
+  vector<vector<int>> counts( nvd, vector<int>(nchannel, 0) );
+  for( int vd = 0; vd < 18; ++vd )
+    for( int i = 1; i < nchannel; ++i )
+      counts[vd][i] = (vd + 1)*10 + ((i*(vd+3)) % 7);
+  for( int i = 1; i < nchannel; ++i )
+  {
+    counts[18][i] = counts[16][i] + counts[17][i];
+    counts[19][i] = counts[0][i] + counts[1][i] + counts[2][i];
+  }
+  
+  string header = "Field, Unit", acq = "AcqTime, Microsec", live = "LiveTime, Microsec";
+  string spec_header = "LinChannel, keV";
+  for( int vd = 0; vd < nvd; ++vd )
+  {
+    header += ", VD" + std::to_string(vd + 1);
+    spec_header += ", VD" + std::to_string(vd + 1);
+    acq += ",10000000";
+    live += ",9000000";
+  }
+  
+  string csv = "RadAssist,,5.4.10.0,,July 31, 2014\r\nDevice Type,, RS-705\r\n\r\n"
+               + header + "\r\n" + acq + "\r\n" + live + "\r\n\r\n"
+               "Linear Spectrum,, " + std::to_string(nchannel) + " ch\r\n" + spec_header + "\r\n";
+  for( int i = 0; i < nchannel; ++i )
+  {
+    csv += std::to_string(i) + ", " + std::to_string(3*i);
+    for( int vd = 0; vd < nvd; ++vd )
+      csv += "," + std::to_string( i ? counts[vd][i] : 9000000 );
+    csv += ",\r\n";
+  }
+  
+  SpecFile spec;
+  istringstream input( csv );
+  REQUIRE( spec.load_from_txt_or_csv( input ) );
+  REQUIRE( spec.num_measurements() == nvd );
+  
+  typedef std::underlying_type<Measurement::DerivedDataProperties>::type DerivedProps_t;
+  const DerivedProps_t is_derived = static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::IsDerived )
+                                     | static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::SumOfOtherDetectors );
+  for( const shared_ptr<const Measurement> &m : spec.measurements() )
+  {
+    const string &name = m->detector_name();
+    CAPTURE( name );
+    const bool derived = ((m->derived_data_properties() & is_derived) == is_derived);
+    CHECK( derived == ((name == "VD19") || (name == "VD20")) );
+    if( name == "VD19" )
+    {
+      REQUIRE( m->remarks().size() == 1 );
+      CHECK( m->remarks()[0].find( "VD17 + VD18" ) != string::npos );
+    }else if( name == "VD20" )
+    {
+      REQUIRE( m->remarks().size() == 1 );
+      CHECK( m->remarks()[0].find( "VD1 + VD2 + VD3" ) != string::npos );
+    }
+  }//for( loop over measurements )
+}//TEST_CASE( "RadAssist CSV sums with many VDs" )
+
+
+TEST_CASE( "N42 detectors that are sums of other detectors are marked derived" )
+{
+  // Writes a two-sample N42-2012 file with detectors VD1, VD2, VD3, where VD3 = VD1 + VD2 (unless
+  //  modified by `tweak`), then reads it back.
+  const auto make_and_load = []( const float scale, const bool tweak, const size_t nchannel,
+                                 SpecFile &loaded ) {
+    SpecFile spec;
+    for( int sample = 1; sample <= 2; ++sample )
+    {
+      vector<vector<float>> counts( 3, vector<float>(nchannel, 0.0f) );
+      for( size_t i = 0; i < nchannel; ++i )
+      {
+        counts[0][i] = std::floor( scale * (5 + ((i*(3 + sample)) % 11)) );
+        counts[1][i] = std::floor( scale * (7 + ((i*(5 + sample)) % 13)) );
+        counts[2][i] = counts[0][i] + counts[1][i];
+      }
+      if( tweak && (sample == 2) )
+        counts[2][17] += 1.0f;
+      
+      for( size_t det = 0; det < 3; ++det )
+      {
+        auto m = make_shared<Measurement>();
+        m->set_detector_name( "VD" + std::to_string(det + 1) );
+        m->set_sample_number( sample );
+        m->set_gamma_counts( make_shared<vector<float>>( counts[det] ), 10.0f, 10.5f );
+        spec.add_measurement( m, false );
+      }
+    }//for( loop over samples )
+    spec.cleanup_after_load();
+    
+    stringstream strm;
+    REQUIRE( spec.write_2012_N42( strm ) );
+    REQUIRE( loaded.load_from_N42( strm ) );
+    REQUIRE( loaded.num_measurements() == 6 );
+  };//make_and_load
+  
+  typedef std::underlying_type<Measurement::DerivedDataProperties>::type DerivedProps_t;
+  const DerivedProps_t is_derived = static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::IsDerived )
+                                     | static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::SumOfOtherDetectors );
+  
+  SpecFile summed;
+  make_and_load( 1.0f, false, 128, summed );
+  for( const shared_ptr<const Measurement> &m : summed.measurements() )
+  {
+    CAPTURE( m->detector_name() );
+    const bool is_sum = (m->detector_name() == "VD3");
+    CHECK( ((m->derived_data_properties() & is_derived) == is_derived) == is_sum );
+    if( is_sum )
+    {
+      REQUIRE( m->remarks().size() == 1 );
+      CHECK( m->remarks()[0] == "Sum of VD1 + VD2 (determined from channel counts)." );
+    }
+  }
+  
+  // The summed detector shares sample numbers with its parts, but is ordered after them (as derived
+  //  data), so make sure looking it up, and summing it, still works.
+  for( const int sample : {1, 2} )
+  {
+    CAPTURE( sample );
+    const shared_ptr<const Measurement> vd3 = summed.measurement( sample, string("VD3") );
+    REQUIRE( vd3 );
+    CHECK( vd3->detector_name() == "VD3" );
+    CHECK( vd3->sample_number() == sample );
+    REQUIRE( summed.measurement( sample, string("VD1") ) );
+    
+    const shared_ptr<Measurement> sum = summed.sum_measurements( {sample}, {"VD3"}, nullptr );
+    REQUIRE( sum );
+    CHECK( sum->gamma_count_sum() == doctest::Approx( vd3->gamma_count_sum() ) );
+  }
+  
+  // Writing and reading back again keeps things the same (and doesnt add another remark)
+  {
+    stringstream strm;
+    REQUIRE( summed.write_2012_N42( strm ) );
+    SpecFile reread;
+    REQUIRE( reread.load_from_N42( strm ) );
+    for( const shared_ptr<const Measurement> &m : reread.measurements() )
+    {
+      CHECK( ((m->derived_data_properties() & is_derived) == is_derived) == (m->detector_name() == "VD3") );
+      CHECK( m->remarks().size() == ((m->detector_name() == "VD3") ? 1 : 0) );
+      CHECK( m->title().empty() );
+    }
+  }
+  
+  // Not a sum in every sample, or too few counts to be sure (here, VD3 has 62 counts), isnt marked
+  for( const bool low_counts : {false, true} )
+  {
+    CAPTURE( low_counts );
+    SpecFile not_summed;
+    make_and_load( (low_counts ? 0.0667f : 1.0f), !low_counts, (low_counts ? 64 : 128), not_summed );
+    if( low_counts )
+      CHECK( not_summed.gamma_count_sum() > 100.0 );  // The sum is still there, just not marked
+    for( const shared_ptr<const Measurement> &m : not_summed.measurements() )
+    {
+      CHECK( (m->derived_data_properties() & is_derived) == 0 );
+      CHECK( m->remarks().empty() );
+    }
+  }
+}//TEST_CASE( "N42 detectors that are sums of other detectors are marked derived" )
+
+
+TEST_CASE( "Keeping an energy calibration variant updates summed detector remarks" )
+{
+  // RSI files name detectors like "VD1_intercal_LinEnCal"; keeping one variant renames them "VD1".
+  SpecFile spec;
+  const size_t nchannel = 64;
+  vector<vector<float>> counts( 3, vector<float>(nchannel, 0.0f) );
+  for( size_t i = 0; i < nchannel; ++i )
+  {
+    counts[0][i] = static_cast<float>( 5 + ((i*3) % 11) );
+    counts[1][i] = static_cast<float>( 7 + ((i*5) % 13) );
+    counts[2][i] = counts[0][i] + counts[1][i];
+  }
+  // The two variants have the same counts, but different energy calibrations, so parts must not be
+  //  taken from the other variant.
+  for( const string variant : { "LinEnCal", "CmpEnCal" } )
+  {
+    auto cal = make_shared<EnergyCalibration>();
+    cal->set_polynomial( nchannel, {0.0f, (variant == "LinEnCal") ? 3.0f : 12.0f}, {} );
+    for( size_t det = 0; det < 3; ++det )
+    {
+      auto m = make_shared<Measurement>();
+      m->set_detector_name( "VD" + std::to_string(det + 1) + "_intercal_" + variant );
+      m->set_sample_number( 1 );
+      m->set_gamma_counts( make_shared<vector<float>>( counts[det] ), 10.0f, 10.5f );
+      m->set_energy_calibration( cal );
+      spec.add_measurement( m, false );
+    }
+  }
+  spec.cleanup_after_load();
+  REQUIRE( spec.mark_summed_detectors_as_derived() );
+  
+  // Two sums in a sample (one per variant) must still get unique <Spectrum> ids, and read back
+  {
+    stringstream strm;
+    REQUIRE( spec.write_2012_N42( strm ) );
+    const string xml = strm.str();
+    CHECK( xml.find( "VD3_intercal_LinEnCal" ) != string::npos );
+    size_t pos = 0, nsums = 0;
+    set<string> sum_ids;
+    while( (pos = xml.find( "Spectrum-DetSum\"", pos )) != string::npos )
+    {
+      const size_t start_pos = xml.rfind( '"', pos );
+      sum_ids.insert( xml.substr( start_pos, pos - start_pos ) );
+      ++nsums;
+      ++pos;
+    }
+    CHECK( nsums == 2 );
+    CHECK( sum_ids.size() == 2 );
+    
+    SpecFile reread;
+    REQUIRE( reread.load_from_N42( strm ) );
+    CHECK_NOTHROW( SpecFile::equal_enough( spec, reread ) );
+  }
+  
+  spec.keep_energy_cal_variants( {"LinEnCal"} );
+  const shared_ptr<const Measurement> vd3 = spec.measurement( 1, string("VD3") );
+  REQUIRE( vd3 );
+  REQUIRE( vd3->remarks().size() == 1 );
+  CHECK( vd3->remarks()[0] == "Sum of VD1 + VD2 (determined from channel counts)." );
+}//TEST_CASE( "Keeping an energy calibration variant updates summed detector remarks" )
+
+
+TEST_CASE( "Summed detectors in passthrough files keep their sample numbers through N42-2012" )
+{
+  // A long background, then many short foreground samples, of detectors A, B, and C = A + B.
+  auto cal = make_shared<EnergyCalibration>();
+  cal->set_polynomial( 128, {0.0f, 24.0f}, {} );
+  
+  const auto make_meas = [&cal]( const string &name, const int sample, const vector<float> &counts,
+                                 const float real_time, const time_point_t start,
+                                 const SourceType type ) -> shared_ptr<Measurement> {
+    auto m = make_shared<Measurement>();
+    m->set_detector_name( name );
+    m->set_sample_number( sample );
+    m->set_gamma_counts( make_shared<vector<float>>( counts ), 0.98f*real_time, real_time );
+    m->set_energy_calibration( cal );
+    m->set_start_time( start );
+    m->set_source_type( type );
+    return m;
+  };
+  
+  typedef std::underlying_type<Measurement::DerivedDataProperties>::type DerivedProps_t;
+  const DerivedProps_t det_sum = static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::IsDerived )
+                                 | static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::SumOfOtherDetectors );
+  
+  for( const unsigned int flags : { static_cast<unsigned int>(SpecFile::StandardCleanup),
+                                    static_cast<unsigned int>(SpecFile::ReorderSamplesByTime) } )
+  {
+    CAPTURE( flags );
+    SpecFile spec;
+    time_point_t start = time_from_string( "2024-01-02T03:04:05" );
+    for( int sample = 1; sample <= 40; ++sample )
+    {
+      const bool is_back = (sample == 1);
+      vector<float> a( 128 ), b( 128 );
+      for( size_t i = 0; i < 128; ++i )
+      {
+        a[i] = static_cast<float>( (is_back ? 50 : 3) + ((i*(sample + 2)) % 7) );
+        b[i] = static_cast<float>( (is_back ? 40 : 2) + ((i*(sample + 5)) % 5) );
+      }
+      vector<float> c( 128 );
+      for( size_t i = 0; i < 128; ++i )
+        c[i] = a[i] + b[i];
+      
+      const float real_time = is_back ? 60.0f : 0.5f;
+      const SourceType type = is_back ? SourceType::Background : SourceType::Foreground;
+      spec.add_measurement( make_meas( "A", sample, a, real_time, start, type ), false );
+      spec.add_measurement( make_meas( "B", sample, b, real_time, start, type ), false );
+      spec.add_measurement( make_meas( "C", sample, c, real_time, start, type ), false );
+      start += std::chrono::milliseconds( is_back ? 60000 : 500 );
+    }//for( loop over samples )
+    spec.cleanup_after_load( flags );
+    REQUIRE( spec.mark_summed_detectors_as_derived( flags ) );
+    
+    const auto check = [&det_sum]( const SpecFile &f ) {
+      REQUIRE( f.sample_numbers().size() == 40 );
+      for( const int sample : f.sample_numbers() )
+      {
+        const shared_ptr<const Measurement> c = f.measurement( sample, string("C") );
+        REQUIRE( c );
+        CHECK( c->derived_data_properties() == det_sum );
+        CHECK( c->title().empty() );
+        REQUIRE( f.measurement( sample, string("A") ) );
+        CHECK( f.measurement( sample, string("A") )->start_time() == c->start_time() );
+      }
+    };//check
+    
+    check( spec );
+    
+    stringstream strm;
+    REQUIRE( spec.write_2012_N42( strm ) );
+    
+    // Every "id" attribute in the file must be unique
+    const string xml = strm.str();
+    set<string> ids;
+    size_t pos = 0, nids = 0;
+    while( (pos = xml.find( " id=\"", pos )) != string::npos )
+    {
+      pos += 5;
+      const size_t end_pos = xml.find( '"', pos );
+      REQUIRE( end_pos != string::npos );
+      ids.insert( xml.substr( pos, end_pos - pos ) );
+      ++nids;
+    }
+    CHECK( ids.size() == nids );
+    
+    SpecFile reread;
+    REQUIRE( reread.load_from_N42( strm ) );
+    check( reread );
+  }//for( loop over cleanup flags )
+}//TEST_CASE( "Summed detectors in passthrough files keep their sample numbers through N42-2012" )
 
 
 TEST_CASE( "PHD #g_Energy calibration does not depend on block order" )

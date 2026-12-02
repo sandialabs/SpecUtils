@@ -1369,17 +1369,52 @@ bool SpecFile::load_from_spectraline_iec( std::istream &input )
     //   bytes 20-23: Segment number (4 chars; leading spaces ARE zeros)
     //   bytes 24-29: Digital offset (6 chars; leading spaces ARE zeros)
     {
-      const std::string &r1 = lines[0];
+      // Use the record as-is: `lines[0]` has had a leading space removed, but here a leading space
+      //  is part of the system identification.
+      std::string r1 = first.substr( 4 );
+      while( !r1.empty() && ((r1.back() == '\r') || (r1.back() == '\n') || (r1.back() == ' ')) )
+        r1.pop_back();
+
       auto field = [&r1]( size_t off, size_t len ) -> std::string {
         if( off >= r1.size() ) return "";
         return r1.substr( off, std::min(len, r1.size() - off) );
       };
-      const std::string sys_id    = rstrip( cp1251_to_utf8( field(0, 8) ) );
-      const std::string subsys_id = rstrip( cp1251_to_utf8( field(8, 8) ) );
+      std::string sys_id    = rstrip( cp1251_to_utf8( field(0, 8) ) );
+      std::string subsys_id = rstrip( cp1251_to_utf8( field(8, 8) ) );
       // SpecUtils::trim works on the numeric fields (they may be all spaces).
       std::string adc_str = field(16, 4);  SpecUtils::trim( adc_str );
       std::string seg_str = field(20, 4);  SpecUtils::trim( seg_str );
       std::string off_str = field(24, 6);  SpecUtils::trim( off_str );
+
+      // Identifications longer than their 8 characters have been seen (e.g., a Canberra export
+      //  with "        Scionix2x2   1   1     0"), pushing the numeric fields past their columns.
+      //  So if the record is longer than its 30 characters and ends in three integers, take those
+      //  as the ADC, segment, and offset, with the sub-system identification running up to them.
+      if( r1.size() > 30 )
+      {
+        size_t pos = r1.size();
+        std::string nums[3];
+        bool all_ints = true;
+        for( int k = 2; all_ints && (k >= 0); --k )
+        {
+          while( (pos > 0) && (r1[pos-1] == ' ') )
+            --pos;
+          const size_t token_end = pos;
+          while( (pos > 0) && (r1[pos-1] != ' ') )
+            --pos;
+          nums[k] = r1.substr( pos, token_end - pos );
+          all_ints = !nums[k].empty() && (nums[k].find_first_not_of( "0123456789" ) == std::string::npos);
+        }//for( loop over the last three tokens )
+
+        if( all_ints && (pos >= 16) )
+        {
+          subsys_id = cp1251_to_utf8( r1.substr( 8, pos - 8 ) );
+          SpecUtils::trim( subsys_id );
+          adc_str = nums[0];
+          seg_str = nums[1];
+          off_str = nums[2];
+        }
+      }//if( record longer than its fixed-width fields )
 
       if( !sys_id.empty() )
         instrument_model_local = sys_id;
@@ -1587,15 +1622,12 @@ bool SpecFile::load_from_spectraline_iec( std::istream &input )
     if( !meas_parse_warnings.empty() )
       meas->set_parse_warnings( meas_parse_warnings );
 
-    if( manufacturer_.empty() )
-      set_manufacturer( "LSRM" );
-    // Prefer record-1 SYS_ID / SUBSYS_ID over the generic "SpectraLine"
-    // fallback when they were present.
+    // IEC 1455 is a generic exchange format (also written by, e.g., Canberra software), so we dont
+    //  assume a manufacturer or model; only use what record 1 gives.
     if( instrument_id_.empty() && !instrument_id_local.empty() )
       set_instrument_id( instrument_id_local );
-    if( instrument_model_.empty() )
-      set_instrument_model( instrument_model_local.empty() ? "SpectraLine"
-                                                           : instrument_model_local );
+    if( instrument_model_.empty() && !instrument_model_local.empty() )
+      set_instrument_model( instrument_model_local );
 
     measurements_.push_back( meas );
     cleanup_after_load();

@@ -19,6 +19,7 @@
 
 #include "SpecUtils_config.h"
 
+#include <map>
 #include <cmath>
 #include <limits>
 #include <cctype>
@@ -265,6 +266,34 @@ bool SpecFile::load_from_txt_or_csv( std::istream &istr )
   }
   
   istr.seekg( startpos, ios::beg );
+  
+  {// Begin check for RadAssist CSV exports
+    string line;
+    while( SpecUtils::safe_get_line( istr, line, 4096 ) && SpecUtils::trim_copy(line).empty() && istr.good() )
+    {
+    }
+    SpecUtils::trim( line );
+    const bool radassist_full = SpecUtils::istarts_with( line, "RadAssist," );
+    if( radassist_full
+       || (SpecUtils::istarts_with( line, "Ch" ) && SpecUtils::icontains( line, "keV" )) )
+    {
+      istr.clear();
+      istr.seekg( startpos, ios::beg );
+      if( load_from_radassist_csv( istr ) )
+        return true;
+      
+      // The generic parser would take the live time in channel 0 as counts, so we wont use it.
+      if( radassist_full )
+      {
+        istr.clear();
+        istr.seekg( startpos, ios::beg );
+        return false;
+      }
+    }//if( could be RadAssist )
+    
+    istr.clear();
+    istr.seekg( startpos, ios::beg );
+  }// End check for RadAssist CSV exports
   
   double gamma_sum = 0.0, neutron_sum = 0.0;
   while( istr.good() )
@@ -1886,6 +1915,360 @@ bool SpecFile::load_from_srpm210_csv( std::istream &input )
   
   return true;
 }//bool load_from_srpm210_csv( std::istream &input );
+
+
+bool SpecFile::load_from_radassist_csv( std::istream &input )
+{
+  /* CSV exported by the Radiation Solutions Inc. (RSI) "RadAssist" software, for RS-70x systems.
+   Two layouts are known:
+   - A full export, beginning with a "RadAssist,,<version>" line, followed by device, time, and
+     per "virtual detector" (VD) analysis results, a "Field, Unit, VD1, VD2,..." table of
+     acquisition times, live times, and detector counts, then a "Linear Spectrum" table (columns
+     are channel, keV, then one column per VD), and a "Compressed Spectrum" table (a non-linear
+     rebinning of the linear spectrum, which we dont load).
+   - A short export of just a "Ch,En[keV],Last Sample,Selection," table.
+   In both layouts the channel 0 "counts" are the live time, in microseconds.
+   
+   A VD may be the sum of other VDs (e.g., "VD1 = VD3 + VD4"); these are marked as derived data
+   (see #mark_summed_detectors_as_derived), so users can choose which to use.
+   */
+  reset();
+  
+  if( !input.good() )
+    return false;
+  
+  const istream::pos_type orig_pos = input.tellg();
+  
+  try
+  {
+    string line;
+    vector<string> fields;
+    
+    // Reads the next line, splitting it into trimmed fields; returns false at end of input.
+    const auto next_line = [&]() -> bool {
+      if( !SpecUtils::safe_get_line( input, line, 4096 ) && line.empty() && !input )
+        return false;
+      SpecUtils::trim( line );
+      fields.clear();
+      if( !line.empty() )
+        SpecUtils::split_no_delim_compress( fields, line, "," );
+      for( string &f : fields )
+        SpecUtils::trim( f );
+      return true;
+    };//next_line
+    
+    const auto field_as_double = [&fields]( const size_t index ) -> double {
+      double val = 0.0;
+      if( (index >= fields.size()) || fields[index].empty()
+         || !SpecUtils::parse_double( fields[index].c_str(), fields[index].size(), val ) )
+        throw runtime_error( "Invalid numeric field" );
+      return val;
+    };//field_as_double
+    
+    size_t num_invalid_counts = 0;
+    
+    // Reads a table whose rows are "channel, energy, counts_0, counts_1, ..."; stops at the first
+    //  empty or non-numeric row.  Channel numbers must be sequential, starting at zero.
+    const auto read_spectrum_table = [&]( const size_t ncols, vector<float> &energies,
+                                          vector<vector<float>> &counts ) {
+      counts.assign( ncols, vector<float>() );
+      while( next_line() && !line.empty() )
+      {
+        int channel = -1;
+        if( fields.empty() || !SpecUtils::parse_int( fields[0].c_str(), fields[0].size(), channel ) )
+          break;
+        if( channel != static_cast<int>(energies.size()) )
+          throw runtime_error( "Unexpected channel number" );
+        energies.push_back( static_cast<float>( field_as_double(1) ) );
+        for( size_t col = 0; col < ncols; ++col )
+        {
+          float value = 0.0f;
+          if( (fields.size() <= (2 + col))
+             || !SpecUtils::parse_float( fields[2+col].c_str(), fields[2+col].size(), value ) )
+          {
+            value = 0.0f;
+            num_invalid_counts += 1;
+          }
+          counts[col].push_back( value );
+        }
+      }
+      
+      if( energies.size() < 16 )
+        throw runtime_error( "Not enough channels" );
+    };//read_spectrum_table
+    
+    do
+    {
+      if( !next_line() )
+        throw runtime_error( "Empty file" );
+    }while( line.empty() );
+    
+    const bool full_export = SpecUtils::iequals_ascii( fields[0], "RadAssist" );
+    const bool short_export = !full_export && (fields.size() >= 3)
+                               && SpecUtils::iequals_ascii( fields[0], "Ch" )
+                               && SpecUtils::istarts_with( fields[1], "En" )
+                               && SpecUtils::icontains( fields[1], "keV" );
+    if( !full_export && !short_export )
+      throw runtime_error( "Not a RadAssist CSV file" );
+    
+    vector<string> spec_names;        // Column (i.e., VD) names of the spectrum table
+    vector<float> energies;           // keV of each channel
+    vector<vector<float>> spectra;    // Counts for each column of spectrum table
+    map<string,vector<double>> vd_fields;  // e.g., {"AcqTime", {seconds of VD1, ...}}
+    vector<string> vd_field_names;    // Column names of the "Field, Unit, VD1,..." table
+    time_point_t start_time{};
+    auto analysis = make_shared<DetectorAnalysis>();
+    
+    const auto local_time_field = [&fields,this]() -> time_point_t {
+      // e.g., "Start Time,,UTC1423665601, 02/11/2015,09:40:01", where the last two fields are local
+      //  time.  SpecUtils uses local time, so we'll use the local time-of-day to find the UTC
+      //  offset, which avoids having to know the date format (MM/DD/YYYY vs DD/MM/YYYY).
+      long long epoch = 0;
+      if( (fields.size() < 3) || !SpecUtils::istarts_with( fields[2], "UTC" )
+          || !(stringstream( fields[2].substr(3) ) >> epoch) || (epoch <= 0) )
+        return time_point_t{};
+      
+      int hour = -1, minute = -1, second = -1;
+      char colon1 = '\0', colon2 = '\0';
+      if( (fields.size() < 5)
+         || !(stringstream( fields[4] ) >> hour >> colon1 >> minute >> colon2 >> second)
+         || (colon1 != ':') || (colon2 != ':') || (hour < 0) || (hour > 23)
+         || (minute < 0) || (minute > 59) || (second < 0) || (second > 60) )
+      {
+        parse_warnings_.push_back( "Could not determine local time from '" + fields[0]
+                                   + "', so UTC time was used." );
+        return time_point_t{} + std::chrono::seconds( epoch );
+      }
+      
+      const long long day = 24*3600;
+      long long offset = (3600LL*hour + 60LL*minute + second) - (epoch % day);
+      if( offset > 14*3600 )
+        offset -= day;
+      if( offset <= -12*3600 )
+        offset += day;
+      offset = 900 * static_cast<long long>( std::round( offset / 900.0 ) ); // Nearest 15 minutes
+      
+      return time_point_t{} + std::chrono::seconds( epoch + offset );
+    };//local_time_field
+    
+    if( short_export )
+    {
+      spec_names.insert( end(spec_names), begin(fields) + 2, end(fields) );
+      while( !spec_names.empty() && spec_names.back().empty() )
+        spec_names.pop_back();
+      if( spec_names.empty() )
+        throw runtime_error( "No spectrum columns" );
+      read_spectrum_table( spec_names.size(), energies, spectra );
+    }else
+    {
+      if( fields.size() > 2 )
+        analysis->algorithm_component_versions_.push_back( {"RadAssist", fields[2]} );
+      
+      while( next_line() )
+      {
+        if( fields.size() < 2 )
+          continue;
+        
+        const string &key = fields[0];
+        if( SpecUtils::iequals_ascii( key, "Device Type" ) && (fields.size() > 2) )
+        {
+          instrument_model_ = fields[2];
+        }else if( SpecUtils::iequals_ascii( key, "Device Serial" ) && (fields.size() > 2) )
+        {
+          instrument_id_ = fields[2];
+        }else if( SpecUtils::iequals_ascii( key, "Start Time" ) )
+        {
+          start_time = local_time_field();
+        }else if( SpecUtils::iequals_ascii( key, "Analysis Time" ) )
+        {
+          analysis->analysis_start_time_ = local_time_field();
+        }else if( (SpecUtils::iequals_ascii( key, "TemplLibVers" )
+                   || SpecUtils::iequals_ascii( key, "SpAnDllVers" )) && (fields.size() > 2) )
+        {
+          analysis->algorithm_component_versions_.push_back( {key, fields[2]} );
+        }else if( SpecUtils::iequals_ascii( key, "Spect.An." ) && (fields.size() > 3) )
+        {
+          // Nuclide ID results for a VD; rows like "[1],8,Sodium,22,34.00528,8.52322,2", with
+          //  columns "Idx,IsoID,IsoName, A, SNR, Dose,Category".
+          const string det_name = fields[2] + fields[3];
+          while( next_line() && !line.empty() )
+          {
+            if( (fields.size() < 7) || (fields[0].size() < 3) || (fields[0][0] != '[') )
+              continue;
+            DetectorAnalysisResult result;
+            result.detector_ = det_name;
+            result.nuclide_ = fields[2];
+            if( !fields[3].empty() && (fields[3] != "0") )
+              result.nuclide_ += "-" + fields[3];
+            result.remark_ = "SNR=" + fields[4] + ", Dose=" + fields[5] + ", Category=" + fields[6];
+            analysis->results_.push_back( result );
+          }
+        }else if( SpecUtils::iequals_ascii( key, "Field" ) && SpecUtils::iequals_ascii( fields[1], "Unit" ) )
+        {
+          // Per-VD values, like "AcqTime, Microsec,309999732,0,309999627,309999732,"
+          vd_field_names.assign( begin(fields) + 2, end(fields) );
+          while( !vd_field_names.empty() && vd_field_names.back().empty() )
+            vd_field_names.pop_back();
+          
+          while( next_line() && !line.empty() && (fields.size() >= (2 + vd_field_names.size())) )
+          {
+            double multiple = 1.0;
+            if( SpecUtils::iequals_ascii( fields[1], "Microsec" ) )
+              multiple = 1.0E-6;
+            else if( SpecUtils::iequals_ascii( fields[1], "Millisec" ) )
+              multiple = 1.0E-3;
+            
+            vector<double> values;
+            for( size_t i = 0; i < vd_field_names.size(); ++i )
+            {
+              double value = 0.0;
+              if( !SpecUtils::parse_double( fields[2+i].c_str(), fields[2+i].size(), value ) )
+                break;
+              values.push_back( multiple * value );
+            }
+            
+            if( values.size() == vd_field_names.size() )
+              vd_fields[fields[0]] = values;
+          }
+        }else if( SpecUtils::iequals_ascii( key, "Linear Spectrum" ) )
+        {
+          if( !spectra.empty() )
+            throw runtime_error( "Multiple linear spectra" );
+          if( !next_line() || (fields.size() < 3) )
+            throw runtime_error( "Missing linear spectrum header" );
+          spec_names.assign( begin(fields) + 2, end(fields) );
+          while( !spec_names.empty() && spec_names.back().empty() )
+            spec_names.pop_back();
+          if( spec_names.empty() )
+            throw runtime_error( "No spectrum columns" );
+          read_spectrum_table( spec_names.size(), energies, spectra );
+        }
+        // We'll ignore the "Compressed Spectrum" section, "End Time" (we use per-VD AcqTime), etc.
+      }//while( next_line() )
+    }//if( short_export ) / else
+    
+    if( spectra.empty() )
+      throw runtime_error( "No spectra found" );
+    
+    // The "Ch,En[keV]" header of the short export isnt very distinctive, so we'll also require
+    //  channel 0 to look like a live time (in microseconds): zero energy, and much larger than any
+    //  other channel (unless the column name is a known RadAssist one).
+    if( short_export )
+    {
+      if( energies[0] != 0.0f )
+        throw runtime_error( "Channel 0 energy not zero" );
+      
+      for( size_t col = 0; col < spectra.size(); ++col )
+      {
+        const vector<float> &counts = spectra[col];
+        const float max_other = *std::max_element( begin(counts) + 1, end(counts) );
+        const bool known_name = SpecUtils::iequals_ascii( spec_names[col], "Last Sample" )
+                                || SpecUtils::iequals_ascii( spec_names[col], "Selection" );
+        if( (counts[0] <= max_other) || (counts[0] <= 0.0f)
+           || (!known_name && (counts[0] < 1000.0f*max_other)) )
+          throw runtime_error( "Channel 0 doesnt look like a live time" );
+      }
+    }//if( short_export )
+    
+    if( num_invalid_counts )
+      parse_warnings_.push_back( std::to_string(num_invalid_counts) + " channel count values were"
+                                 " missing or invalid, and were set to zero." );
+    
+    // Energies are typically integer keV, so we'll accept a linear calibration if consistent
+    //  with them, to within rounding.
+    const size_t nchannel = energies.size();
+    shared_ptr<EnergyCalibration> energy_cal = make_shared<EnergyCalibration>();
+    try
+    {
+      const float offset = energies.front();
+      const float gain = (energies.back() - energies.front()) / (nchannel - 1);
+      bool is_linear = (gain > 0.0f);
+      for( size_t i = 0; is_linear && (i < nchannel); ++i )
+        is_linear = (fabs( offset + gain*i - energies[i] ) < 0.51f);
+      if( is_linear )
+        energy_cal->set_polynomial( nchannel, {offset, gain}, {} );
+      else
+        energy_cal->set_lower_channel_energy( nchannel, energies );
+    }catch( std::exception &e )
+    {
+      parse_warnings_.push_back( "Invalid energy calibration: " + string(e.what()) );
+      energy_cal = make_shared<EnergyCalibration>();
+    }//try / catch
+    
+    // Returns the per-VD field value (e.g., "LiveTime"), or -1 if not available
+    const auto vd_value = [&]( const string &field, const string &det_name ) -> double {
+      const auto field_pos = vd_fields.find( field );
+      const auto name_pos = std::find( begin(vd_field_names), end(vd_field_names), det_name );
+      if( (field_pos == end(vd_fields)) || (name_pos == end(vd_field_names)) )
+        return -1.0;
+      const size_t index = static_cast<size_t>( name_pos - begin(vd_field_names) );
+      return (index < field_pos->second.size()) ? field_pos->second[index] : -1.0;
+    };//vd_value
+    
+    vector<shared_ptr<Measurement>> meas;
+    for( size_t col = 0; col < spectra.size(); ++col )
+    {
+      auto m = make_shared<Measurement>();
+      auto counts = make_shared<vector<float>>( spectra[col] );
+      
+      const double live_time = vd_value( "LiveTime", spec_names[col] );
+      const double real_time = vd_value( "AcqTime", spec_names[col] );
+      m->live_time_ = static_cast<float>( (live_time >= 0.0) ? live_time : 1.0E-6*(*counts)[0] );
+      m->real_time_ = static_cast<float>( std::max( real_time, 0.0 ) );
+      (*counts)[0] = 0.0f;
+      
+      m->gamma_counts_ = counts;
+      m->gamma_count_sum_ = std::accumulate( begin(*counts), end(*counts), 0.0 );
+      m->energy_calibration_ = energy_cal;
+      m->start_time_ = start_time;
+      
+      if( full_export )
+      {
+        m->detector_name_ = spec_names[col];
+      }else
+      {
+        m->title_ = spec_names[col];
+        m->sample_number_ = static_cast<int>( col + 1 );
+      }
+      
+      meas.push_back( m );
+    }//for( size_t col = 0; col < spectra.size(); ++col )
+    
+    
+    measurements_.insert( end(measurements_), begin(meas), end(meas) );
+    manufacturer_ = "Radiation Solutions Inc.";
+    
+    if( !analysis->results_.empty() )
+    {
+      analysis->algorithm_name_ = "RadAssist";
+      detectors_analysis_ = analysis;
+    }
+    
+    cleanup_after_load();
+    
+    // Mark VDs that are sums of other VDs (e.g., "VD1 = VD3 + VD4") as derived, so users can choose.
+    if( full_export )
+    {
+      map<string,double> num_physical_dets;
+      for( const string &name : spec_names )
+      {
+        const double det_count = vd_value( "DetCount", name );
+        if( det_count >= 0.0 )
+          num_physical_dets[name] = det_count;
+      }
+      mark_summed_detectors_as_derived( StandardCleanup, num_physical_dets );
+    }//if( full_export )
+    
+    return true;
+  }catch( std::exception & )
+  {
+    reset();
+    input.clear();
+    input.seekg( orig_pos, ios::beg );
+  }//try / catch
+  
+  return false;
+}//bool load_from_radassist_csv( std::istream &input )
   
 
   

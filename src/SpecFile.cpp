@@ -149,6 +149,21 @@ using SpecUtils::time_from_string;
 #endif
 
 
+
+namespace
+{
+  /** Returns if the only derived-data property of `m` is being the sum of other detectors in the same
+   sample (see SpecFile::mark_summed_detectors_as_derived); these share sample numbers with non-derived
+   data, unlike other derived data.
+   */
+  bool is_sum_of_other_detectors_only( const SpecUtils::Measurement &m )
+  {
+    typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+    return (m.derived_data_properties() == (static_cast<uint32_t>(DerivedProps::IsDerived)
+                                            | static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors)));
+  }
+}//namespace
+
 namespace
 {
   
@@ -2738,7 +2753,11 @@ std::shared_ptr<const Measurement> SpecFile::measurement( const int sample_numbe
 {
   std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
 
-  if( properties_flags_ & kNotSampleDetectorTimeSorted )
+  // Derived data is ordered after non-derived data (see compare_by_derived_sample_det_time), so if
+  //  there is any derived data (which may share sample numbers with non-derived data, e.g., a
+  //  detector that is a sum of others), `measurements_` may not be sorted by sample then detector
+  //  number, and we cant use a binary search.
+  if( properties_flags_ & (kNotSampleDetectorTimeSorted | kDerivedDataMeasurements) )
   {
     std::map<int, std::vector<size_t> >::const_iterator pos;
     pos = sample_to_measurements_.find( sample_number );
@@ -3554,7 +3573,8 @@ void Measurement::equal_enough( const Measurement &lhs, const Measurement &rhs )
         {DerivedDataProperties::UsedForAnalysis,"UsedForAnalysis"},
         {DerivedDataProperties::ProcessedFurther,"ProcessedFurther"},
         {DerivedDataProperties::BackgroundSubtracted,"BackgroundSubtracted"},
-        {DerivedDataProperties::IsBackground,"IsBackground"}
+        {DerivedDataProperties::IsBackground,"IsBackground"},
+        {DerivedDataProperties::SumOfOtherDetectors,"SumOfOtherDetectors"}
       };
       
       if( val == 0 )
@@ -4953,7 +4973,8 @@ void SpecFile::set_sample_numbers_by_time_stamp( const bool sort_meas_types_sepa
       //  always segregate it here - even when not sorting measurement types separately -
       //  otherwise it would be assigned time-interleaved sample numbers that arent
       //  monotonic once the final sort moves derived data to the end.
-      if( m->derived_data_properties() )
+      //  Detectors that are sums of other detectors keep the sample numbers of their parts though.
+      if( m->derived_data_properties() && !is_sum_of_other_detectors_only( *m ) )
       {
         sorted_derived.push_back( m );
         continue;
@@ -5052,7 +5073,8 @@ void SpecFile::set_sample_numbers_by_time_stamp( const bool sort_meas_types_sepa
       //  always segregate it here - even when not sorting measurement types separately -
       //  otherwise it would be assigned time-interleaved sample numbers that arent
       //  monotonic once the final sort moves derived data to the end.
-      if( m->derived_data_properties() )
+      //  Detectors that are sums of other detectors keep the sample numbers of their parts though.
+      if( m->derived_data_properties() && !is_sum_of_other_detectors_only( *m ) )
       {
         derived_data[detnum].push_back( m );
       }else if( !sort_meas_types_separately )
@@ -5264,6 +5286,188 @@ std::set<std::string> SpecFile::find_detector_names() const
 
   return det_names;
 }//set<string> find_detector_names() const
+
+
+bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flags,
+                                                 const std::map<std::string,double> &num_physical_dets )
+{
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
+  
+  // Sample/detector pairs need to be unique to compare detectors sample-by-sample
+  if( properties_flags_ & MeasurementProperties::kNotUniqueSampleDetectorNumbers )
+    return false;
+  
+  typedef std::underlying_type<Measurement::DerivedDataProperties>::type DerivedProps_t;
+  const DerivedProps_t is_derived = static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::IsDerived );
+  const DerivedProps_t is_det_sum = static_cast<DerivedProps_t>( Measurement::DerivedDataProperties::SumOfOtherDetectors );
+  
+  // The non-derived gamma spectra of each detector, by sample number
+  struct DetInfo
+  {
+    std::string name;
+    std::map<int,std::shared_ptr<Measurement>> samples;
+    double total = 0.0;
+  };
+  
+  std::map<std::string,DetInfo> det_infos;
+  for( const std::shared_ptr<Measurement> &m : measurements_ )
+  {
+    if( !m || (m->derived_data_properties_ & is_derived) || !m->gamma_counts_
+       || (m->gamma_counts_->size() < 16) )
+      continue;
+    
+    DetInfo &info = det_infos[m->detector_name_];
+    info.name = m->detector_name_;
+    info.samples[m->sample_number_] = m;
+    info.total += m->gamma_count_sum_;
+  }//for( const std::shared_ptr<Measurement> &m : measurements_ )
+  
+  if( det_infos.size() < 3 )
+    return false;
+  
+  // A sum has more counts than any of its parts, so by visiting in order of increasing counts, we
+  //  only need to check against (subsets of) the non-sum detectors visited so far.
+  std::vector<const DetInfo *> order;
+  for( const auto &name_info : det_infos )
+    order.push_back( &name_info.second );
+  std::stable_sort( begin(order), end(order), []( const DetInfo *a, const DetInfo *b ){
+    return a->total < b->total;
+  } );
+  
+  const auto num_dets = [&num_physical_dets]( const DetInfo *info ) -> double {
+    const auto pos = num_physical_dets.find( info->name );
+    return (pos == end(num_physical_dets)) ? -1.0 : pos->second;
+  };
+  
+  // To avoid coincidental matches, we'll require some minimum number of counts in a sum
+  const double min_sum_counts = 100.0;
+  
+  bool marked_any = false;
+  std::vector<const DetInfo *> parts;
+  for( const DetInfo *info : order )
+  {
+    if( info->total <= 0.0 )
+      continue;
+    
+    // Only detectors with data in exactly the same samples, the same energy calibration, and no
+    //  channel exceeding this detectors, can be parts of it; this usually leaves only a few.
+    std::vector<const DetInfo *> candidates;
+    for( const DetInfo *part : parts )
+    {
+      bool fits = (part->samples.size() == info->samples.size());
+      for( auto iter = begin(info->samples); fits && (iter != end(info->samples)); ++iter )
+      {
+        const auto part_pos = part->samples.find( iter->first );
+        fits = (part_pos != end(part->samples));
+        if( !fits )
+          break;
+        
+        // Summing channel-by-channel only makes sense for the same energy binning
+        const std::shared_ptr<const EnergyCalibration> &sum_cal = iter->second->energy_calibration_;
+        const std::shared_ptr<const EnergyCalibration> &part_cal = part_pos->second->energy_calibration_;
+        fits = ((sum_cal == part_cal) || (sum_cal && part_cal && (*sum_cal == *part_cal)));
+        
+        const std::vector<float> &sum_counts = *iter->second->gamma_counts_;
+        const std::vector<float> &part_counts = *part_pos->second->gamma_counts_;
+        fits = (fits && (sum_counts.size() == part_counts.size()));
+        for( size_t channel = 0; fits && (channel < sum_counts.size()); ++channel )
+          fits = (part_counts[channel] <= sum_counts[channel]);
+      }//for( loop over samples )
+      
+      if( fits )
+        candidates.push_back( part );
+    }//for( const DetInfo *part : parts )
+    
+    // Candidates are in order of increasing counts; if there are too many, we'll keep the largest
+    //  ones, as they are the most likely to be needed to make up this detectors counts.
+    const size_t max_candidates = 20;
+    if( candidates.size() > max_candidates )
+      candidates.erase( begin(candidates), end(candidates) - max_candidates );
+    const size_t ncandidates = candidates.size();
+    
+    uint32_t found_subset = 0;
+    if( info->total >= min_sum_counts )
+    {
+      const double this_num_dets = num_dets( info );
+      
+      for( uint32_t subset = 1; !found_subset && (subset < (uint32_t(1) << ncandidates)); ++subset )
+      {
+        if( !(subset & (subset - 1)) )  // Need at least two parts
+          continue;
+        
+        double sum = 0.0, sum_num_dets = 0.0;
+        for( size_t i = 0; i < ncandidates; ++i )
+        {
+          if( subset & (uint32_t(1) << i) )
+          {
+            sum += candidates[i]->total;
+            sum_num_dets += num_dets( candidates[i] );
+          }
+        }
+        
+        if( fabs(sum - info->total) > 0.5 )
+          continue;
+        
+        // If the number of physical detectors is given, they must add up as well.
+        if( (this_num_dets > 0.0) && (fabs(sum_num_dets - this_num_dets) > 0.5) )
+          continue;
+        
+        bool all_match = true;
+        for( auto iter = begin(info->samples); all_match && (iter != end(info->samples)); ++iter )
+        {
+          const std::vector<float> &sum_counts = *iter->second->gamma_counts_;
+          for( size_t channel = 0; all_match && (channel < sum_counts.size()); ++channel )
+          {
+            float channel_sum = 0.0f;
+            for( size_t i = 0; i < ncandidates; ++i )
+            {
+              if( subset & (uint32_t(1) << i) )
+                channel_sum += (*candidates[i]->samples.at(iter->first)->gamma_counts_)[channel];
+            }
+            all_match = (channel_sum == sum_counts[channel]);
+          }//for( loop over channels )
+        }//for( loop over samples )
+        
+        if( all_match )
+          found_subset = subset;
+      }//for( loop over subsets )
+    }//if( info->total >= min_sum_counts )
+    
+    if( !found_subset )
+    {
+      parts.push_back( info );
+      continue;
+    }
+    
+    std::vector<std::string> part_names;
+    for( size_t i = 0; i < ncandidates; ++i )
+    {
+      if( found_subset & (uint32_t(1) << i) )
+        part_names.push_back( candidates[i]->name );
+    }
+    std::sort( begin(part_names), end(part_names), []( const std::string &a, const std::string &b ){
+      return (a.size() != b.size()) ? (a.size() < b.size()) : (a < b);  // So "VD2" is before "VD10"
+    } );
+    
+    std::string remark = "Sum of ";
+    for( size_t i = 0; i < part_names.size(); ++i )
+      remark += (i ? " + " : "") + part_names[i];
+    remark += " (determined from channel counts).";
+    
+    for( const auto &sample_meas : info->samples )
+    {
+      sample_meas.second->derived_data_properties_ |= (is_derived | is_det_sum);
+      sample_meas.second->remarks_.push_back( remark );
+    }
+    
+    marked_any = true;
+  }//for( const DetInfo *info : order )
+  
+  if( marked_any )
+    cleanup_after_load( cleanup_flags );
+  
+  return marked_any;
+}//bool mark_summed_detectors_as_derived(...)
 
 
 void SpecFile::cleanup_after_load( const unsigned int flags )
@@ -5613,9 +5817,12 @@ void SpecFile::cleanup_after_load( const unsigned int flags )
 #if( PERFORM_DEVELOPER_CHECKS )
     if( !(properties_flags_ & kNotSampleDetectorTimeSorted) )
     {
+      // Derived data is ordered after non-derived data (see compare_by_derived_sample_det_time), so
+      //  sample numbers may decrease where the derived data starts.
       bool sampleNumSorted = true;
       for( size_t i = 1; sampleNumSorted && (i < measurements_.size()); ++i )
-        sampleNumSorted = (measurements_[i-1]->sample_number_ <= measurements_[i]->sample_number_);
+        sampleNumSorted = (measurements_[i-1]->sample_number_ <= measurements_[i]->sample_number_)
+                          || (!measurements_[i-1]->derived_data_properties_ && measurements_[i]->derived_data_properties_);
       if( !sampleNumSorted )
         log_developer_error( __func__, "Found a case where sample numbers weren't sorted!" );
       assert( sampleNumSorted );
@@ -7054,6 +7261,7 @@ void SpecFile::set_detector_type_from_other_info()
        && !icontains( manufacturer_, "SPRDs R Us")
        && !(manufacturer_=="BTI" && instrument_model_=="FlexSpec")
        && !(manufacturer_=="labZY")
+       && !(manufacturer_=="Georadis")
        && !icontains( manufacturer_, "SSC Pacific")
        && !icontains( instrument_model_, "ASP-")
        && !(icontains( manufacturer_, "Kromek") && instrument_model_=="MultiSpect/KSpect")
@@ -8777,6 +8985,23 @@ size_t SpecFile::keep_energy_cal_variants( const std::set<std::string> &variants
   }//for( auto &ptr : measurements_ )
   
   measurements_.swap( keepers );
+  
+  // Detectors were renamed (e.g., "VD1_intercal_LinEnCal" to "VD1"), so update the names of the
+  //  parts in the remarks of detectors that are sums of other detectors.
+  if( variants.size() == 1 )
+  {
+    const string ending = "_intercal_" + *begin(variants);
+    const uint32_t det_sum = static_cast<uint32_t>( Measurement::DerivedDataProperties::SumOfOtherDetectors );
+    for( const shared_ptr<Measurement> &m : measurements_ )
+    {
+      if( m->derived_data_properties_ & det_sum )
+      {
+        for( string &remark : m->remarks_ )
+          SpecUtils::ireplace_all( remark, ending.c_str(), "" );
+      }
+    }//for( const shared_ptr<Measurement> &m : measurements_ )
+  }//if( variants.size() == 1 )
+  
   cleanup_after_load();
   
   modified_ = modifiedSinceDecode_ = true;

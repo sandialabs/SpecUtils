@@ -975,7 +975,14 @@ public:
     
     /** Bit set if it was detected this #Measurement was used and the background in the analysis.  This is not always detected.
      */
-    IsBackground = (1 << 5)
+    IsBackground = (1 << 5),
+    
+    /** Bit set if this #Measurement is the channel-by-channel sum of other detectors in the same
+     sample (e.g., an RSI "virtual detector" that sums others); see
+     #SpecFile::mark_summed_detectors_as_derived.  Unlike other derived data, these measurements share
+     sample numbers with the measurements they are summed from.
+     */
+    SumOfOtherDetectors = (1 << 6)
   };//enum class DerivedDataProperties
   
   uint32_t derived_data_properties() const;
@@ -1883,6 +1890,9 @@ public:
   /** Load the CSV format from SRPM210 files */
   bool load_from_srpm210_csv( std::istream &input );
   
+  /** Load the CSV exported by the Radiation Solutions Inc. "RadAssist" software (RS-70x systems). */
+  bool load_from_radassist_csv( std::istream &input );
+  
   /** Load the CSV based Kromek D3S raw data log file. */
   bool load_from_D3S_raw( std::istream &input );
   
@@ -2036,6 +2046,26 @@ public:
   };//enum CleanupFlags
   
   virtual void cleanup_after_load( const unsigned int flags = StandardCleanup );
+  
+  /** Marks the gamma spectra of detectors that are the channel-by-channel sum of two or more other
+   detectors (in every sample the detector has data for) as derived data
+   (Measurement::DerivedDataProperties::IsDerived), with a remark naming the parts; e.g., RSI
+   systems have "virtual detectors" (VDs), where some VDs are sums of others.
+   
+   Only gamma spectra are compared; neutron counts are not, as they are often not per-detector (e.g.,
+   a parser may attach the same neutron counts to each gamma detector).
+   
+   Should be called after #cleanup_after_load, and if any detectors are marked, #cleanup_after_load
+   will be called again, with the given flags (marked measurements keep their sample numbers, even
+   with ReorderSamplesByTime).
+   
+   \param num_physical_dets Optional number of physical detectors, for each detector name; if given
+          for a sum and each of its parts, they must add up.
+   
+eturns If any detectors were marked as derived.
+   */
+  bool mark_summed_detectors_as_derived( const unsigned int cleanup_flags = StandardCleanup,
+                                         const std::map<std::string,double> &num_physical_dets = {} );
   
   //recalc_total_counts(): does NOT recalculate totals for Measurements, just
   //  from them!  Is always called by cleanup_after_load().

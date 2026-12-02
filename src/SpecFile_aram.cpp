@@ -229,7 +229,34 @@ bool SpecFile::load_from_aram( std::istream &input )
     
     filedata[event_tag_clos_pos] = orig_close_char;
     
+    // Sets the polynomial energy calibration on the foreground and background; returns success.
+    const auto set_polynomial_cal = [&fore_meas, &back_meas]( const vector<float> &coefs ) -> bool {
+      try
+      {
+        auto newcal = make_shared<EnergyCalibration>();
+        newcal->set_polynomial( fore_meas->num_gamma_channels(), coefs, {} );
+
+        shared_ptr<EnergyCalibration> backcal = newcal;
+        if( back_meas
+            && (back_meas->num_gamma_channels() != fore_meas->num_gamma_channels())
+            && (back_meas->num_gamma_channels() > 0) )
+        {
+          backcal = make_shared<EnergyCalibration>();
+          backcal->set_polynomial( back_meas->num_gamma_channels(), coefs, {} );
+        }
+
+        fore_meas->energy_calibration_ = newcal;
+        if( back_meas && back_meas->num_gamma_channels() )
+          back_meas->energy_calibration_ = backcal;
+        return true;
+      }catch( std::exception & )
+      {
+      }
+      return false;
+    };//set_polynomial_cal lambda
+
     //Try and get energy calibration.
+    bool have_energy_cal = false;
     size_t calib_pos = string::npos, coef_start = string::npos, coef_end = string::npos;
     calib_pos = filedata.rfind("<Calibration");
     if( calib_pos != string::npos )
@@ -241,35 +268,49 @@ bool SpecFile::load_from_aram( std::istream &input )
       vector<float> coefs;
       const size_t coef_strlen = coef_end - coef_start - 14;
       SpecUtils::split_to_floats( &filedata[coef_start+14], coef_strlen, coefs );
-      
+
       if( coefs.size() > 1 && coefs.size() < 10 )
-      {
-        try
-        {
-          auto newcal = make_shared<EnergyCalibration>();
-          newcal->set_polynomial( fore_meas->num_gamma_channels(), coefs, {} );
-          fore_meas->energy_calibration_ = newcal;
-          
-          if( back_meas
-              && (back_meas->num_gamma_channels() != fore_meas->num_gamma_channels())
-              && (back_meas->num_gamma_channels() > 0) )
-          {
-            newcal = make_shared<EnergyCalibration>();
-            newcal->set_polynomial( back_meas->num_gamma_channels(), coefs, {} );
-          }
-          
-          if( back_meas && back_meas->num_gamma_channels() )
-            back_meas->energy_calibration_ = newcal;
-        }catch( std::exception & )
-        {
-          
-        }
-      }//if( we got the coefficients )
+        have_energy_cal = set_polynomial_cal( coefs );
     }//if( we found the coefficients )
-    
+
     vector<string> begin_remarks;
     const string begindata( &(filedata[0]), &(filedata[event_tag_pos]) );
     SpecUtils::split(begin_remarks, begindata, "\r\n");
+
+    // Without a <Calibration> block, fit a calibration to the "gamma peaks" header line, which
+    //  lists peaks as groups of five values: channel, energy from the instruments nominal
+    //  calibration, actual energy (keV), area, and FWHM (%); e.g.,
+    //  "gamma peaks 137.623 407.92 661.27 58187.8  8.80  93.893 274.68 446.81 1196.6 11.13 ...".
+    for( size_t i = 0; !have_energy_cal && (i < begin_remarks.size()); ++i )
+    {
+      if( !SpecUtils::istarts_with( begin_remarks[i], "gamma peaks" ) )
+        continue;
+
+      vector<float> vals;
+      const string valstr = begin_remarks[i].substr( 11 );
+      if( !SpecUtils::split_to_floats( valstr.c_str(), valstr.size(), vals ) || (vals.size() % 5) )
+        break;
+
+      vector<pair<float,float>> channel_energies;
+      for( size_t j = 0; (j + 4) < vals.size(); j += 5 )
+      {
+        if( (vals[j] > 0.0f) && (vals[j+2] > 0.0f) )
+          channel_energies.emplace_back( vals[j], vals[j+2] );
+      }
+
+      // Quadratic if there are enough points (these detectors are a little non-linear), else linear.
+      for( size_t ncoefs = std::min( size_t(3), channel_energies.size() );
+           !have_energy_cal && (ncoefs >= 2); --ncoefs )
+      {
+        try
+        {
+          const vector<float> coefs = fit_poly_energy_cal_from_points( channel_energies, ncoefs );
+          have_energy_cal = set_polynomial_cal( coefs );
+        }catch( std::exception & )
+        {
+        }
+      }//for( try quadratic, then linear )
+    }//for( loop over header lines )
     string lat_str, lon_str;
     for( const auto &remark : begin_remarks )
     {
