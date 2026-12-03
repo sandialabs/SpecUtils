@@ -324,6 +324,7 @@ namespace
           if( (std::floor(coeffs[0]) == coeffs[0])
              && (coeffs.size() >= 3)
              && (coeffs[0] > 0.0f)
+             && (std::fabs(coeffs[0]) < 1.0E6f) //loose sanity bound, just so the size_t cast below is well-defined
              && (coeffs[2] > 0.0f) //positive gain
              && ((static_cast<size_t>(coeffs[0]) + 2) == coeffs.size()) )
           {

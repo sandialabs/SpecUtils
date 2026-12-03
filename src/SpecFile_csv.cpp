@@ -547,6 +547,13 @@ bool SpecFile::load_from_D3S_raw( std::istream &input )
     if( (bin_start_index < 0) || (bin_last_index < 0) || (live_time_index < 0) )
       throw runtime_error( "Failed to find necessary CSV headers" );
     
+    // The number of "Bin(...)" columns should match the number of channels the energy calibration
+    //  was specified for; we also require each spectrum row to actually have all of these columns
+    //  (see below), so a small file cant cause a large amount of memory to be allocated.
+    if( (bin_last_index < bin_start_index)
+       || ((static_cast<size_t>(bin_last_index - bin_start_index) + 1) != energy_cal->num_channels()) )
+      throw runtime_error( "Number of Bin(...) columns doesnt match number of channel energies" );
+    
     
     int sample_num = 1;
     
@@ -569,6 +576,9 @@ bool SpecFile::load_from_D3S_raw( std::istream &input )
         return "";
       };
     
+      // Require all the channel data to be present on the line
+      if( fields.size() <= static_cast<size_t>(bin_last_index) )
+        return nullptr;
       
       bool failed_any_parse = false;
       double gamma_sum = 0.0;
@@ -892,8 +902,11 @@ void Measurement::set_info_from_txt_or_csv( std::istream& istr )
       {
         if( nfields==1 )
         {
-          column_map[0] = kCounts;
-        }if( nfields==2 && simple_isdigit(fields[1][0]) )
+          // Data that is a single column of numbers, without a header saying what it is, is left
+          //  for the TKA parser (`load_from_tka`), which decides if it is a TKA file (live time,
+          //  real time, then channel counts), or just a list of channel counts.
+          throw runtime_error( "Headerless single-column data; leaving for TKA parser" );
+        }else if( nfields==2 && simple_isdigit(fields[1][0]) )
         {
           column_map[0] = kEnergy;
           column_map[1] = kCounts;

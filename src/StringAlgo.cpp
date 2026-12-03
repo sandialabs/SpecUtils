@@ -836,25 +836,102 @@ namespace SpecUtils
     //  the replacement string contains the search string
     const bool replace_contains_pattern = icontains( replacement, pattern );
     
-    const size_t replacment_len = strlen(replacement);
-    bool found = true;
-    const char *start = input.c_str(), *end = input.c_str() + input.size();
     const std::locale loc;
-
-    while( found )
-    {
-      const char * const it = std::search( start, end, pattern, pattern+paternlen,
-                                          char_iequal<char>(loc) );
-      found = (it != end);
-      if( found )
+    char_iequal<char> iequal( loc );
+    
+    // Quick check if there is anything to do
+    if( std::search( input.c_str(), input.c_str() + input.size(), pattern, pattern + paternlen, iequal )
+        == (input.c_str() + input.size()) )
+      return;
+    
+    // We build the output in a single pass (previously we did an erase+insert in the string for
+    //  each match, which is quadratic in the number of matches - e.g., a few MB of ',' characters
+    //  would take minutes).
+    //
+    // To preserve the previous semantics, when the replacement does not contain the pattern, the
+    //  replacement text is re-scanned (along with the following input), so, for example, replacing
+    //  "  " with " " collapses any run of spaces to a single space.  We do this by keeping the
+    //  not-yet-scanned replacement text in `pending`, which logically precedes `input[in_pos...]`.
+    const string replacement_str = replacement;
+    const size_t input_len = input.size();
+    
+    string output;
+    output.reserve( input_len );
+    
+    string pending;
+    size_t pending_pos = 0, in_pos = 0;
+    
+    // Returns the number of characters left to scan
+    auto num_remaining = [&]() -> size_t {
+      return (pending.size() - pending_pos) + (input_len - in_pos);
+    };
+    
+    // Returns character at position `k` of the not-yet-scanned text
+    auto char_at = [&]( const size_t k ) -> char {
+      const size_t npending = pending.size() - pending_pos;
+      return (k < npending) ? pending[pending_pos + k] : input[in_pos + (k - npending)];
+    };
+    
+    // Removes `n` characters from front of the not-yet-scanned text
+    auto consume = [&]( size_t n ) {
+      const size_t from_pending = (std::min)( n, pending.size() - pending_pos );
+      pending_pos += from_pending;
+      n -= from_pending;
+      in_pos += n;
+      if( pending_pos >= pending.size() )
       {
-        size_t delstart = it - input.c_str();
-        input.erase( delstart, paternlen );
-        input.insert( delstart, replacement );
-        start = input.c_str() + delstart + (replace_contains_pattern ? replacment_len : size_t(0));
-        end = input.c_str() + input.size();
-      }//if( found )
-    }//while( found )
+        pending.clear();
+        pending_pos = 0;
+      }
+    };
+    
+    while( num_remaining() >= paternlen )
+    {
+      if( pending_pos >= pending.size() )
+      {
+        // Nothing pending, so we can use std::search to quickly skip over non-matching input
+        const char * const begin_ptr = input.c_str() + in_pos;
+        const char * const end_ptr = input.c_str() + input_len;
+        const char * const it = std::search( begin_ptr, end_ptr, pattern, pattern + paternlen, iequal );
+        output.append( begin_ptr, it );
+        in_pos += (it - begin_ptr);
+        if( it == end_ptr )
+          break;
+      }else
+      {
+        bool matches = true;
+        for( size_t j = 0; matches && (j < paternlen); ++j )
+          matches = iequal( char_at(j), pattern[j] );
+        
+        if( !matches )
+        {
+          output += char_at( 0 );
+          consume( 1 );
+          continue;
+        }
+      }//if( nothing pending ) / else
+      
+      // If we are here, the pattern matches at the front of the not-yet-scanned text
+      consume( paternlen );
+      
+      if( replace_contains_pattern )
+      {
+        output += replacement_str;
+      }else
+      {
+        // Re-scan the replacement text (and following input)
+        pending = replacement_str + pending.substr( pending_pos );
+        pending_pos = 0;
+      }
+    }//while( num_remaining() >= paternlen )
+    
+    // Append whatever is left
+    if( pending_pos < pending.size() )
+      output.append( pending, pending_pos, string::npos );
+    if( in_pos < input_len )
+      output.append( input, in_pos, string::npos );
+    
+    input.swap( output );
     
 #if(PERFORM_DEVELOPER_CHECKS && !SpecUtils_BUILD_FUZZING_TESTS)
     /*

@@ -40,6 +40,8 @@ namespace
 bool dev_pairs_need_cleanup( const vector<pair<float,float>> &orig )
 {
   bool inputOk = (orig.size() >= 2);
+  for( size_t i = 0; inputOk && (i < orig.size()); ++i )
+    inputOk = (std::isfinite(orig[i].first) && std::isfinite(orig[i].second));
   for( size_t i = 1; inputOk && (i < orig.size()); ++i )
     inputOk = (orig[i-1].first < orig[i].first);
    
@@ -51,7 +53,15 @@ bool dev_pairs_need_cleanup( const vector<pair<float,float>> &orig )
  */
 vector<pair<float,float>> cleanup_dev_pairs( const vector<pair<float,float>> &orig )
 {
-  vector<pair<float,float>> altered = orig;
+  // Remove any non-finite deviation pairs (from untrusted files); NaN values would give
+  //  `std::sort` an inconsistent ordering, which is undefined behavior.
+  vector<pair<float,float>> altered;
+  altered.reserve( orig.size() );
+  for( const pair<float,float> &dev : orig )
+  {
+    if( std::isfinite(dev.first) && std::isfinite(dev.second) )
+      altered.push_back( dev );
+  }
   
   std::sort( begin(altered), end(altered) );
     

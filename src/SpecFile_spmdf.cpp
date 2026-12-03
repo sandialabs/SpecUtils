@@ -230,7 +230,14 @@ namespace
     }
     
     info.alarmColor = fields[1];
-    SpecUtils::parse_int( fields[2].c_str(), fields[2].size(), info.occupancyNumber );
+    if( !SpecUtils::parse_int( fields[2].c_str(), fields[2].size(), info.occupancyNumber )
+       || (info.occupancyNumber < 0) || (info.occupancyNumber > 1000000) )
+    {
+      // We later compute sample numbers like `1000*occupancyNumber + timeChunkNumber`, so we
+      //  need to keep this value reasonable to avoid integer overflow.
+      info.success = false;
+      return;
+    }
     info.lastStartTime = SpecUtils::time_from_string( fields[3].c_str() );
     
     //    cout << "'" << fields[3] << "'--->" << info.lastStartTime << endl;
@@ -361,6 +368,14 @@ namespace
       return;
     }
     
+    // Make sure the values are in a reasonable range before converting to int (out-of-range
+    //  float to int conversion is undefined behavior)
+    if( (vals[0] < 0.0f) || (vals[0] > 1.0E6f) || (vals[1] < -999.0f) || (vals[1] > 999.0f) )
+    {
+      info.success = false;
+      return;
+    }
+    
     info.numTimeSlicesAgregated = static_cast<int>( vals[0] );
     info.timeChunkNumber = static_cast<int>( vals[1] );
     info.counts.clear();
@@ -397,6 +412,13 @@ namespace
     }
     
     SpecUtils::parse_int( line.c_str() + pos1 + 1, line.size() - pos1 - 1, info.timeChunkNumber );
+    if( (info.timeChunkNumber < -999) || (info.timeChunkNumber > 999) )
+    {
+      // Sample numbers are computed as `1000*occupancyNumber + timeChunkNumber`, so the chunk
+      //  number must be less than 1000 in magnitude (this also prevents integer overflow).
+      info.success = false;
+      return;
+    }
     info.spectrum.reset( new vector<float>() );
     
     vector<float> vals;
@@ -1438,7 +1460,7 @@ bool SpecFile::load_from_spectroscopic_daily_file( std::istream &input )
       const int totalChunks = gammas[gammas.size()-1]->timeChunkNumber;
       const float dtMeasStart = meas->real_time_ * (totalChunks - 1);
       const float timecor = dtMeasStart * float(totalChunks-gamma.timeChunkNumber)/float(totalChunks);
-      if( !IsNan(timecor) && !IsInf(timecor) ) //protect against UB
+      if( !IsNan(timecor) && !IsInf(timecor) && (fabs(timecor) < 1.0E8f) ) //protect against UB
       {
         const chrono::seconds wholesec( static_cast<int>(floor(timecor)) );
         const chrono::microseconds fracsec( static_cast<int>(1.0E6 * (timecor-floor(timecor))) );

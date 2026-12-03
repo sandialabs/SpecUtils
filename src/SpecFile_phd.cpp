@@ -205,6 +205,10 @@ bool SpecFile::load_from_phd( std::istream &input )
           if( (floorf(fields[0]) != fields[0]) || (fields[0] < 0.0f) || IsNan(fields[0]) || IsInf(fields[0]) )
             throw runtime_error( "First col of spectrum data must be integer >= 0" );
           
+          // Range check before converting to size_t (out-of-range float to int conversion is UB)
+          if( fields[0] > static_cast<float>(nchannel + 1) )
+            throw runtime_error( "First col of spectrum data larger than number of channels" );
+          
           const size_t start_channel = static_cast<size_t>( fields[0] );
           
           if( (last_channel != 0) && ((start_channel <= last_channel) || (start_channel > nchannel)) )

@@ -19,6 +19,8 @@
 
 #include "SpecUtils_config.h"
 
+#include <map>
+#include <set>
 #include <cmath>
 #include <cctype>
 #include <memory>
@@ -3660,6 +3662,9 @@ public:
       //  energy binning.
       vector< pair<std::shared_ptr<Measurement>,string> > meas_to_cal_id;
       
+      // Collect these once, rather than for each <Spectrum>/<GrossCounts> (which is O(N^2))
+      const DetectorQualityNodes det_quality_nodes = get_detector_quality_nodes( meas_node );
+      
         XML_FOREACH_CHILD( spectrum_node, meas_node, "Spectrum" )
         {
           using rapidxml::internal::compare;
@@ -4038,7 +4043,7 @@ public:
           }//if( is_gamma ) / else if ( neutron ) / else
           //      const rapidxml::xml_node<char> *extension_node = XML_FIRST_NODE(meas_node, "SpectrumExtension");
           
-          decode_2012_N42_detector_quality( meas, meas_node );
+          decode_2012_N42_detector_quality( meas, det_quality_nodes );
           
           if( derived_data )
           {
@@ -4331,7 +4336,7 @@ public:
           for( size_t i = 0; i < meas->neutron_counts_.size(); ++i )
             meas->neutron_counts_sum_ += meas->neutron_counts_[i];
           
-          decode_2012_N42_detector_quality( meas, meas_node );
+          decode_2012_N42_detector_quality( meas, det_quality_nodes );
           
           
           if( derived_data )
@@ -4603,22 +4608,41 @@ public:
         // this with the following variables:
         vector<bool> already_added_meas_name( meas_to_cal_id.size(), false );
         vector< pair<std::shared_ptr<Measurement>,string> > meas_to_new_det_name;
-      
-        for( size_t i = 1; i < meas_to_cal_id.size(); ++i )
+        
+        // To avoid O(N^2)/O(N^3) behavior for files with many <Spectrum> elements, we precompute
+        //  which measurements are in `meas_to_add`, and only compare measurements with the same
+        //  detector name and start time (which are required to match below anyway).
+        const std::set<const Measurement *> meas_to_add_set( [&](){
+          std::set<const Measurement *> answer;
+          for( auto iter = beginmeas; iter != endmeas; ++iter )
+            answer.insert( iter->get() );
+          return answer;
+        }() );
+        
+        std::map<std::pair<std::string,time_point_t>, std::vector<size_t>> earlier_indices_by_det;
+        
+        for( size_t i = 0; i < meas_to_cal_id.size(); ++i )
         {
           std::shared_ptr<Measurement> &meas = meas_to_cal_id[i].first;
           const std::string &outer_cal_name = meas_to_cal_id[i].second;
           
-          if( std::find(beginmeas,endmeas,meas) == endmeas )
+          if( !meas || !meas_to_add_set.count(meas.get()) )
             continue;
           
-          for( size_t j = 0; j < i; ++j )
+          std::vector<size_t> &earlier_indices
+                     = earlier_indices_by_det[std::make_pair(meas->detector_name_, meas->start_time_)];
+          
+          // Real files only have a few energy calibration variants of the same spectrum, so we will
+          //  limit how many earlier measurements we compare against, to avoid O(N^2) behavior for
+          //  crafted files with many spectra having the same detector name and start time.
+          const size_t max_intercal_compare = 64;
+          if( earlier_indices.size() >= max_intercal_compare )
+            continue;
+          
+          for( const size_t j : earlier_indices )
           {
             std::shared_ptr<Measurement> &innermeas = meas_to_cal_id[j].first;
             const std::string &inner_cal_name = meas_to_cal_id[j].second;
-            
-            if( std::find(beginmeas,endmeas,innermeas) == endmeas )
-              continue;
             
             if( innermeas->detector_name_ == meas->detector_name_
                && innermeas->start_time_ == meas->start_time_
@@ -4648,8 +4672,10 @@ public:
                 already_added_meas_name[j] = true;
               }//if( !already_added_meas )
             }//if( detector name, real, live, and start times are all the same )
-          }//for( size_t j = 0; j < i; ++j )
-        }//for( size_t i = 1; i < meas_to_cal_id.size(); ++i )
+          }//for( const size_t j : earlier_indices )
+          
+          earlier_indices.push_back( i );
+        }//for( size_t i = 0; i < meas_to_cal_id.size(); ++i )
         
         for( const auto &meas_name : meas_to_new_det_name )
           meas_name.first->detector_name_ = meas_name.second;
@@ -4697,15 +4723,43 @@ public:
 
   //decode_2012_N42_detector_quality: gets GPS and detector quality
   //  status as well as InterSpec specific RadMeasurementExtension info (title)
-  static void decode_2012_N42_detector_quality( std::shared_ptr<Measurement> meas,
-                                                            const rapidxml::xml_node<char> *meas_node )
+  /** The child nodes of a <RadMeasurement> that #decode_2012_N42_detector_quality uses.
+   
+   These are collected once per <RadMeasurement>, rather than searched for once per <Spectrum> or
+   <GrossCounts>, since searching the children of a <RadMeasurement> with many <Spectrum>
+   children, for each spectrum, is O(N^2).
+   */
+  struct DetectorQualityNodes
   {
-    if( !meas_node || !meas )
+    std::vector<const rapidxml::xml_node<char> *> det_state_nodes;
+    const rapidxml::xml_node<char> *extension_node = nullptr;
+  };//struct DetectorQualityNodes
+  
+  
+  static DetectorQualityNodes get_detector_quality_nodes( const rapidxml::xml_node<char> *meas_node )
+  {
+    DetectorQualityNodes nodes;
+    if( !meas_node )
+      return nodes;
+    
+    XML_FOREACH_CHILD( det_state_node, meas_node, "RadDetectorState" )
+      nodes.det_state_nodes.push_back( det_state_node );
+    
+    nodes.extension_node = XML_FIRST_NODE(meas_node, "RadMeasurementExtension");
+    
+    return nodes;
+  }//get_detector_quality_nodes(...)
+  
+  
+  static void decode_2012_N42_detector_quality( std::shared_ptr<Measurement> meas,
+                                                const DetectorQualityNodes &nodes )
+  {
+    if( !meas )
       return;
     
     meas->quality_status_ = SpecUtils::QualityStatus::Good;  //2012 N42 defaults to good
     
-    XML_FOREACH_CHILD( det_state_node, meas_node, "RadDetectorState" )
+    for( const rapidxml::xml_node<char> *det_state_node : nodes.det_state_nodes )
     {
       rapidxml::xml_attribute<char> *det_name_attrib = XML_FIRST_IATTRIB(det_state_node, "radDetectorInformationReference");
       string name = xml_value_str(det_name_attrib);
@@ -4732,19 +4786,19 @@ public:
       }
       
       break;
-    }//XML_FOREACH_CHILD( det_state_node, meas_node, "RadDetectorState" )
+    }//for( const rapidxml::xml_node<char> *det_state_node : nodes.det_state_nodes )
     
     
-    rapidxml::xml_node<char> *extension_node = XML_FIRST_NODE(meas_node, "RadMeasurementExtension");
+    const rapidxml::xml_node<char> *extension_node = nodes.extension_node;
     
     if( extension_node )
     {
       //This is vestigial for SpecFile_2012N42_VERSION==2
-      rapidxml::xml_node<char> *title_node = XML_FIRST_NODE(extension_node, "InterSpec:Title");
+      const rapidxml::xml_node<char> *title_node = XML_FIRST_NODE(extension_node, "InterSpec:Title");
       meas->title_ = xml_value_str( title_node );
       
       //This is vestigial for SpecFile_2012N42_VERSION==1
-      rapidxml::xml_node<char> *type_node = XML_FIRST_NODE(extension_node, "InterSpec:DetectorType");
+      const rapidxml::xml_node<char> *type_node = XML_FIRST_NODE(extension_node, "InterSpec:DetectorType");
       meas->detector_description_ = xml_value_str( type_node );
     }//if( detector_type_.size() || title_.size() )
   }//void decode_2012_N42_detector_quality(...)
@@ -8018,7 +8072,7 @@ namespace SpecUtils
       string::size_type locationpos = val.find( "Location " );
       if( locationpos != string::npos )
         measurement_location_name_ = val.substr(locationpos+9);
-      else if( ((locationpos = val.find( " at " )) == string::npos) && (lanepos == string::npos) )
+      else if( ((locationpos = val.find( " at " )) != string::npos) && (lanepos == string::npos) )
         measurement_location_name_ = val.substr(locationpos+4);
       
       if( measurement_location_name_.find("Inspection:") != string::npos )
@@ -8716,8 +8770,6 @@ namespace SpecUtils
       }
     }//for( loop over <RadInstrumentData> nodes - ya, I know we shouldnt have to )
     
-    SpecUtilsAsync::ThreadPool workerpool;
-    
     //  Need to make order in measurements_ reproducible
     vector<std::shared_ptr<std::mutex> > meas_mutexs;
     vector< std::shared_ptr< vector<std::shared_ptr<Measurement> > > > measurements_each_meas;
@@ -8742,6 +8794,11 @@ namespace SpecUtils
     
     // Lets keep track of "RadMeasurement" and "DerivedData" nodes, to help fill in sample numbers
     size_t rad_meas_index = 1;  //we'll start at 1
+    
+    // Note: the thread pool must be declared after all the local variables the workers reference,
+    //  so that if an exception is thrown, the pools destructor (which joins the workers) runs
+    //  before those variables are destroyed.
+    SpecUtilsAsync::ThreadPool workerpool;
     
     // See note above about system that has multiple N42 documents in a single file.
     for( const rapidxml::xml_node<char> *rad_data_node = data_node; rad_data_node;

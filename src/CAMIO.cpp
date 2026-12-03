@@ -697,6 +697,18 @@ std::multimap<CAMIO::CAMBlock, uint32_t> CAMIO::ReadHeader() {
         uint32_t loc;
         std::memcpy(&loc, &(*readData)[headOff + 0x0a], sizeof(uint32_t));
 
+        // Skip blocks that start outside the data, and multiple directory entries pointing to the
+        //  same location (which would cause the same block to be parsed multiple times; valid
+        //  files dont do this, but a crafted file could use it to amplify memory use).
+        if( loc >= readData->size() )
+          continue;
+        
+        bool duplicate_loc = false;
+        for( const auto &prev : blockInfo )
+          duplicate_loc = (duplicate_loc || (prev.second == loc));
+        if( duplicate_loc )
+          continue;
+
         blockInfo.insert({static_cast<CAMBlock>(secId),  static_cast<uint32_t>(loc)});
     }
 
@@ -1071,6 +1083,12 @@ std::vector<Line>& CAMIO::GetLines() {
         uint16_t numRec = ReadUInt16(*readData, pos + 0x1E);
         uint16_t headSize = ReadUInt16(*readData, pos + 0x10);
 
+        // Records must advance through the data; a zero record size with multiple records would
+        //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
+        //  huge number of objects.
+        if( (recSize == 0) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
+
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation
             if( (recSize > 0) && (i > (std::numeric_limits<size_t>::max() / recSize)) )
@@ -1144,6 +1162,12 @@ std::vector<Nuclide>& CAMIO::GetNuclides() {
         uint16_t headSize = ReadUInt16(*readData, pos + 0x10);
         uint32_t lineListOffset = 0x0;
         uint16_t lineListLoc = recSize;
+
+        // Records must advance through the data; a zero record size with multiple records would
+        //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
+        //  huge number of objects.
+        if( (recSize == 0) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
 
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation
@@ -1253,6 +1277,12 @@ std::vector<Peak>& CAMIO::GetPeaks() {
         uint16_t recSize = ReadUInt16(*readData, pos + 0x20);
         uint16_t numRec = ReadUInt16(*readData, pos + 0x1E);
         uint16_t headSize = ReadUInt16(*readData, pos + 0x10);
+
+        // Records must advance through the data; a zero record size with multiple records would
+        //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
+        //  huge number of objects.
+        if( (recSize == 0) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
 
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation
@@ -1397,6 +1427,12 @@ DetInfo& CAMIO::GetDetectorInfo()
         //uint16_t numRec = ReadUInt16(*readData, pos + 0x1E);
         uint16_t numRec = 1;
         uint16_t headSize = ReadUInt16(*readData, pos + 0x10);;
+
+        // Records must advance through the data; a zero record size with multiple records would
+        //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
+        //  huge number of objects.
+        if( (recSize == 0) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
 
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation

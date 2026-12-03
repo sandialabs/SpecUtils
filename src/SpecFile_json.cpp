@@ -22,6 +22,7 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <algorithm>
 #include <fstream>
 #include <assert.h>
 #include <iostream>
@@ -99,9 +100,20 @@ namespace
       const size_t start_pos, const size_t max_dist) -> size_t {
         if (start_pos >= filedata.size())
           throw std::exception();
-        const size_t pos = filedata.find(searchstr, start_pos);
-        if ((pos == string::npos) || ((pos - start_pos) > (max_dist + searchstr.size())))
+        // Only search within the allowed window (a match may start at most
+        //  `max_dist + searchstr.size()` past `start_pos`); searching the whole remainder of the
+        //  file, and then checking the distance, made repeated calls quadratic in file size.
+        const size_t max_start_offset = max_dist + searchstr.size();
+        const size_t window_len = (std::min)( filedata.size() - start_pos,
+                                              max_start_offset + searchstr.size() );
+        const auto window_begin = filedata.begin() + start_pos;
+        const auto window_end = window_begin + window_len;
+        const auto found = std::search( window_begin, window_end, searchstr.begin(), searchstr.end() );
+        if (found == window_end)
           throw std::exception(); //throw runtime_error("Didnt find " + searchstr);
+        const size_t pos = static_cast<size_t>( found - filedata.begin() );
+        if ((pos - start_pos) > max_start_offset)
+          throw std::exception();
         return pos;
     };//find_after
 

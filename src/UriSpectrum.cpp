@@ -485,6 +485,8 @@ vector<uint32_t> zero_compress_expand( const vector<uint32_t> &input )
   {
     if( ((*iter) != 0) || ((iter+1)==dend) )
     {
+      if( expanded.size() >= 131072 )
+        throw runtime_error( "Invalid counted zeros: too many total elements" );
       expanded.push_back(*iter);
     }else
     {
@@ -494,7 +496,7 @@ vector<uint32_t> zero_compress_expand( const vector<uint32_t> &input )
       
       const uint32_t nZeroes = *iter;
       
-      if( (expanded.size() + nZeroes) > 131072 )
+      if( (static_cast<size_t>(expanded.size()) + nZeroes) > 131072 )
         throw runtime_error( "Invalid counted zeros: too many total elements" );
       
       for( uint32_t k = 0; k < nZeroes; ++k )
@@ -1890,7 +1892,10 @@ std::vector<UrlSpectrum> spectrum_decode_first_url( const std::string &url,
     vector<long long> counts;
     if( !SpecUtils::split_to_long_longs( counts_str.c_str(), counts_str.size(), counts )
        || counts.empty() )
-      throw runtime_error( "Failed to parse CSV channel counts ('" + counts_str + "')." );
+      throw runtime_error( "Failed to parse CSV channel counts." );
+    
+    if( counts.size() > 131072 )
+      throw runtime_error( "Too many CSV channel counts." );
     
     spec.m_channel_data.resize( counts.size() );
     for( size_t i = 0; i < counts.size(); ++i )
@@ -1998,6 +2003,9 @@ std::vector<uint32_t> spectrum_decode_not_first_url( std::string url )
     vector<long long> cd_ll;
     if( !SpecUtils::split_to_long_longs( info.m_data.data(), info.m_data.size(), cd_ll ) )
        throw runtime_error( "spectrum_decode_not_first_url: error splitting into integer channel counts" );
+    
+    if( cd_ll.size() > 131072 )
+      throw runtime_error( "spectrum_decode_not_first_url: too many channel counts" );
 
     answer.resize( cd_ll.size() );
     for( size_t i = 0; i < cd_ll.size(); ++i )
@@ -2539,14 +2547,21 @@ void deflate_compress( const void *in_data, size_t in_data_size, std::vector<uin
   deflate_compress_internal( in_data, in_data_size, out_data );
 }
 
+/** The maximum size we will decompress spectrum URI data to.  URIs (e.g., from QR-codes) are
+ typically a few kilobytes; even the largest allowed spectrum (131072 channels) written as CSV is
+ only ~1.5 MB, so this is very generous, while preventing "decompression bombs" (data that
+ compresses ~1000:1) from causing excessive memory use.
+ */
+static const size_t sm_max_uri_decompressed_size = 4u * 1024u * 1024u;
+
 void deflate_decompress( void *in_data, size_t in_data_size, std::string &out_data )
 {
-  deflate_decompress_internal( in_data, in_data_size, out_data );
+  deflate_decompress_internal( in_data, in_data_size, out_data, false, sm_max_uri_decompressed_size );
 }
 
 void deflate_decompress( void *in_data, size_t in_data_size, std::vector<uint8_t> &out_data )
 {
-  deflate_decompress_internal( in_data, in_data_size, out_data );
+  deflate_decompress_internal( in_data, in_data_size, out_data, false, sm_max_uri_decompressed_size );
 }
 
 

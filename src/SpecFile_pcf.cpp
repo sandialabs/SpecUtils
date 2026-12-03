@@ -22,6 +22,7 @@
 #include <cmath>
 #include <tuple>
 #include <cctype>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1451,6 +1452,7 @@ bool SpecFile::load_from_pcf( std::istream &input )
       if( filelen && ((current_pos + data_bytes_needed) > filelen) )
         throw runtime_error( "Channel data extends past end of file" );
 
+
       std::shared_ptr< vector<float> > channel_data = std::make_shared<vector<float> >( num_channel );
       input.read( (char *)&(channel_data->operator[](0)), 4*num_channel );
       
@@ -1490,11 +1492,18 @@ bool SpecFile::load_from_pcf( std::istream &input )
         //For the last spectrum in the file may extend beyond the end of the
         //  file since NRPS may be larger than necessary to capture all the
         //  spectral information, so the extra space is left out of the file
-        const size_t nextpos = static_cast<size_t>( 0 + specstart + bytes_per_record );
+        //
+        // If this record was longer than expected, we will advance to the next record boundary at or
+        //  after the end of this records data - we must never seek backwards into the data we just
+        //  read, or else records could overlap, and a small file could make us allocate an enormous
+        //  amount of memory (each overlapping record allocates up to `sm_max_channels` floats).
+        const size_t nrecords_used = (speclen + bytes_per_record - 1) / bytes_per_record;
+        const size_t nextpos = static_cast<size_t>( 0 + specstart )
+                               + std::max( size_t(1), nrecords_used ) * bytes_per_record;
         if( nextpos > filelen )
           input.seekg( filelen, ios::beg );
         else
-          input.seekg( 0 + specstart + bytes_per_record, ios::beg );
+          input.seekg( nextpos, ios::beg );
       }//if( speclen != (4*NRPS) )
       
       if( spectrum_multiplier > 1.0f && !IsInf(spectrum_multiplier) && !IsNan(spectrum_multiplier) )
@@ -1879,7 +1888,8 @@ bool SpecFile::load_from_pcf( std::istream &input )
           
           set<int> &samples = sample_nums[m->detector_name_];
           int samplenum = last_assigned;
-          while( samples.count(samplenum) )
+          // Sample numbers come from the file, so could be INT_MAX; avoid signed overflow
+          while( samples.count(samplenum) && (samplenum < std::numeric_limits<int>::max()) )
             ++samplenum;
           
           last_assigned = samplenum;
@@ -1935,7 +1945,9 @@ bool SpecFile::load_from_pcf( std::istream &input )
       {
         int col, panel, mca;
         pcf_det_name_to_dev_pair_index( name, col, panel, mca );
-        if( col < 0 || panel < 0 || mca < 0 || col > (compressed_devpair ? 1 : 3) || panel > 7 || mca > 7 )
+        // Compressed deviation pairs have 4 columns, uncompressed have 2 (see where `deviation_pairs`
+        //  is filled in, and the loop below).
+        if( col < 0 || panel < 0 || mca < 0 || col > (compressed_devpair ? 3 : 1) || panel > 7 || mca > 7 )
           continue;
         
         det_name_to_devs[name] = deviation_pairs[col][panel][mca];

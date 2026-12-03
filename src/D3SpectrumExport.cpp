@@ -855,8 +855,11 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
       double ns = meas.neutron_counts_sum();
       if( ns <= 0.0 || IsInf(ns) || IsNan(ns) )
         ns = 0.0;
+      float nlt = meas.neutron_live_time();
+      if( nlt <= 0.0f || IsInf(nlt) || IsNan(nlt) ) //"nan" or "inf" are not valid JSON/JS
+        nlt = 0.0f;
       ostr << ns << ",\n\t\t\t" << q << "neutronLiveTime" << q << ":" 
-        << meas.neutron_live_time() << ",";
+        << nlt << ",";
     }else
     {
       ostr << "null,";

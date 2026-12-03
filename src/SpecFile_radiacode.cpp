@@ -571,9 +571,22 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
     if( !(stringstream(channels_str) >> num_channels) || (num_channels < 16) || (num_channels > 4096) )
       throw runtime_error( "Invalid 'Channels' field" );
 
+    // File-level warnings; these are de-duplicated and set on the SpecFile once at the end (we used
+    //  to copy all accumulated warnings into each Measurement, which used memory/time quadratic in
+    //  the number of lines).
     vector<string> warnings;
+    auto add_file_warning = [&warnings]( const string &msg ){
+      if( std::find( begin(warnings), end(warnings), msg ) == end(warnings) )
+        warnings.push_back( msg );
+    };
+    
     vector<shared_ptr<Measurement>> meass;
     auto energy_cal = make_shared<EnergyCalibration>();
+    
+    // Each line is expanded to a full `num_channels` spectrum, so very short lines can cause a large
+    //  amount of memory to be allocated; limit the total number of measurements and channels.
+    const size_t max_measurements = 50000;
+    const size_t max_total_channels = 64*1024*1024;
 
     int sample_num = 0;
     uint64_t last_timestamp = timestamp;
@@ -586,7 +599,7 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
       
       // We'll be pretty generous about allowing invalid lines
       if( line_warning && (skipped_lines > 5) && (total_lines > 10) && (skipped_lines > (total_lines/10)) ) {
-        warnings.push_back("Many invalid lines detected");
+        add_file_warning("Many invalid lines detected");
         line_warning = false;
       }
 
@@ -626,8 +639,7 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
 
           energy_cal->set_polynomial(num_channels, cal_coefs, {});
         } catch (std::exception& e) {
-          warnings.push_back("Error interpreting energy calibration: " +
-                             string(e.what()));
+          add_file_warning("Error interpreting energy calibration: " + string(e.what()));
         }
         continue;
       }
@@ -672,9 +684,11 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
       const char * const counts_start = line.c_str() + end_nsecond + 1;
       const size_t counts_str_len = (line.c_str() + line.size()) - counts_start;
       
+      vector<string> meas_warnings;
+      
       auto channel_counts = make_shared<vector<float>>();
       if( !split_to_floats( counts_start, counts_str_len, *channel_counts ) )
-        warnings.push_back( "All channel counts may not have been read." );
+        meas_warnings.push_back( "All channel counts may not have been read." );
       
       if( channel_counts->size() < 2 )
       {
@@ -689,6 +703,10 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
       // this format: each spectrum line is truncated when all subsequent values
       // are 0. A single event int channel 0 would be recorded as "0 0 1".
       // Expand that out to the full <num_channels> members.
+      if( (meass.size() >= max_measurements)
+         || (((meass.size() + 1) * num_channels) > max_total_channels) )
+        throw runtime_error( "Too many spectra in file" );
+      
       channel_counts->resize( num_channels, 0.0f );
       
       float real_time = 0.0f;
@@ -700,13 +718,13 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
         real_time = 1.0E-8 * (this_timestamp - last_timestamp);
         if( fabs(real_time - num_seconds) > 1.5 )
         {
-          warnings.push_back( "Indeterminant real-time: timestamp implied " + to_string(real_time) + " seconds" );
+          meas_warnings.push_back( "Indeterminant real-time: timestamp implied " + to_string(real_time) + " seconds" );
           real_time = num_seconds;
         }
       }
       if( (real_time < 0.0f) || IsInf(real_time) || IsNan(real_time) )
       {
-        warnings.push_back( "Real-time was negative, setting to zero." );
+        meas_warnings.push_back( "Real-time was negative, setting to zero." );
         real_time = 0.0f;
       }
       
@@ -718,7 +736,7 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
       meas->live_time_ = estimate_radiacode102_live_time( real_time, gamma_sum );
       meas->gamma_counts_ = channel_counts;
       meas->gamma_count_sum_ = gamma_sum;
-      meas->parse_warnings_ = warnings;
+      meas->parse_warnings_ = std::move( meas_warnings );
       meas->energy_calibration_ = energy_cal;
       meas->sample_number_ = sample_num;
       meas->detector_name_ = "gamma";
@@ -740,6 +758,7 @@ bool SpecFile::load_from_radiacode_spectrogram( std::istream& input )
     
     measurements_ = meass;
     instrument_id_ = serial_num;
+    parse_warnings_.insert( end(parse_warnings_), begin(warnings), end(warnings) );
     
     if( !name.empty() )
       remarks_.push_back( "Name: " + name );

@@ -75,9 +75,17 @@ bool SpecFile::load_iaea_file( const std::string &filename )
   if( !file.is_open() )
     return false;
   
-  uint8_t first_bytes[7] = { 0, 0, 0, 0 };
+  uint8_t first_bytes[7] = { 0, 0, 0, 0, 0, 0, 0 };
   file.read( (char *) (&first_bytes), 7 );
+  const std::streamsize nfirst_bytes = file.gcount();
+  
+  // If the file was shorter than 7 bytes, the read will have set the fail-bit, which `seekg` wont
+  //  clear (making subsequent `tellg` return -1), so we need to clear it.
+  file.clear();
   file.seekg( 0, ios::beg );
+  
+  if( nfirst_bytes < 4 )
+    return false;
   
   const bool is_ncf = ((first_bytes[0] == 'E')
                        && (first_bytes[1] == 'X')
@@ -119,13 +127,17 @@ bool SpecFile::load_iaea_file( const std::string &filename )
     const istream::pos_type eof_pos = file.tellg();
     file.seekg( 0, ios::beg );
     
+    if( eof_pos <= 0 )  //tellg returns -1 on error
+      return false;
+    
     const size_t filesize = static_cast<size_t>( 0 + eof_pos );
     
     string headerdata;
-    headerdata.resize( std::min( size_t(1025), filesize + 1 ) );
-    file.read( &(headerdata[0]), headerdata.size() - 1 );
+    headerdata.resize( std::min( size_t(1024), filesize ) + 1, '\0' );
+    file.read( &(headerdata[0]), static_cast<std::streamsize>(headerdata.size() - 1) );
+    file.clear();
     file.seekg( 0, ios::beg );
-    headerdata.back() = '\0'; //JIC
+    headerdata.back() = '\0'; //JIC; headerdata is never empty here
     
     is_ascii = ((headerdata.find("$DATA:") != string::npos)
                 && (headerdata.find("$MEAS_TIM:") != string::npos));
@@ -1574,6 +1586,7 @@ bool SpecFile::load_from_iaea( std::istream& istr )
         //  "$DATE_MEA:" appears to be the *end* of the measurement, so we'll correct for that
         if( is_special(meas->start_time_)
            || (meas->real_time_ <= std::numeric_limits<float>::epsilon())
+           || (meas->real_time_ > 1.0E9f) // ~30 years; also avoids overflow in the chrono arithmetic below
            || IsInf(meas->real_time_)
            || IsNan(meas->real_time_) )
         {

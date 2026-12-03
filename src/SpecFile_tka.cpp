@@ -76,6 +76,10 @@ bool SpecFile::load_from_tka( std::istream &input )
    .
    .
    counts last channel
+   
+   This parser also reads files that are just a single column of channel counts (with no header),
+   since these are hard to tell apart from TKA files: the CSV/TXT parser declines headerless
+   single-column data, and leaves it for here.  See `is_tka` below for how they are distinguished.
    */
   if( !input.good() )
     return false;
@@ -150,6 +154,7 @@ bool SpecFile::load_from_tka( std::istream &input )
     //  and if it isnt a date time, we'll go back to our current position.
     const istream::pos_type after_time_pos = input.tellg();
     SpecUtils::time_point_t start_time{};
+    bool is_jac = false;
     try
     {
       string line;
@@ -158,6 +163,7 @@ bool SpecFile::load_from_tka( std::istream &input )
       start_time = SpecUtils::time_from_string( line );
       if( SpecUtils::is_special(start_time) )
         throw std::exception();
+      is_jac = true;
     }catch( std::exception & )
     {
       // We failed to read a date/time - not a JAC file
@@ -177,6 +183,30 @@ bool SpecFile::load_from_tka( std::istream &input )
         channel_counts->push_back( dummy );
       }
     }
+    
+    // Decide if this is a TKA file (live time, real time, then channel counts), or just a plain list
+    //  of channel counts.  The number of values doesnt help (TKA files replace the first two
+    //  channels of a power-of-two spectrum with the times), so we go by whether the first two
+    //  values are plausible times: a zero (or negative) live or real time, or one over 30 days, is
+    //  not something an MCA writes into a TKA file - while a plain list commonly starts with
+    //  zero-count channels.  JAC and Georadis files are always taken to have times (Georadis times
+    //  are in milliseconds or microseconds, and are converted below).  A live time larger than the
+    //  real time is taken as the two times being swapped (see below), not as a plain list.  A plain
+    //  list whose first two channels are both non-zero (and not huge) can not be told apart from a
+    //  TKA file, and is read as one.
+    const bool is_georadis = (rval == 2);
+    const bool plausible_times = (livetime > 0.0f) && (realtime > 0.0f)
+                                 && (livetime <= 2592000.0f) && (realtime <= 2592000.0f);
+    const bool is_tka = is_jac || is_georadis || plausible_times;
+    
+    if( !is_tka )
+    {
+      // A plain list of channel counts; the first two values are counts too.
+      channel_counts->insert( begin(*channel_counts), { livetime, realtime } );
+      countssum += livetime;
+      countssum += realtime;
+      livetime = realtime = 0.0f;
+    }//if( !is_tka )
     
     if( channel_counts->size() < 16 )
       throw runtime_error( "Not enough counts" );

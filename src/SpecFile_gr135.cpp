@@ -370,8 +370,59 @@ bool SpecFile::load_from_binary_exploranium( std::istream &input )
       meas->energy_calibration_ = energy_cal_pos->second;
     };//set_energy_cal lamda
     
+    // Like `set_energy_cal`, but only sets (and caches) the energy calibration if it is valid; used
+    //  when searching for a calibration, so failed attempts dont accumulate in `energy_cals`, or
+    //  add warnings to the measurement (which, for a crafted file, could use a lot of memory).
+    auto try_set_energy_cal = [&energy_cals]( const uint16_t nchannel,
+                                              const vector<float> &coeffs,
+                                              shared_ptr<Measurement> meas ) -> bool
+    {
+      // Cheap plausibility checks, so most candidates are rejected without the (expensive)
+      //  exception thrown by `set_polynomial` for invalid calibrations.
+      if( (coeffs.size() < 2) || (nchannel < 2) )
+        return false;
+      for( const float c : coeffs )
+      {
+        if( !std::isfinite(c) || (fabs(c) > 1.0E5f) )
+          return false;
+      }
+      if( (coeffs[1] <= 0.0f) || (fabs(coeffs[0]) > 1000.0f) )
+        return false;
+      const double n = nchannel;
+      const double upper_energy = coeffs[0] + coeffs[1]*n + ((coeffs.size() > 2) ? coeffs[2]*n*n : 0.0);
+      if( !std::isfinite(upper_energy) || (upper_energy <= 10.0) || (upper_energy > 1.0E5) )
+        return false;
+      
+      auto energy_cal_pos = energy_cals.find({nchannel,coeffs});
+      if( energy_cal_pos != std::end(energy_cals) )
+      {
+        if( energy_cal_pos->second->type() == EnergyCalType::InvalidEquationType )
+          return false;
+        meas->energy_calibration_ = energy_cal_pos->second;
+        return true;
+      }
+      
+      auto energy_cal = make_shared<EnergyCalibration>();
+      try
+      {
+        energy_cal->set_polynomial( nchannel, coeffs, {} );
+      }catch( std::exception & )
+      {
+        return false;
+      }
+      
+      energy_cals.insert( {{nchannel, coeffs}, energy_cal} );
+      meas->energy_calibration_ = energy_cal;
+      return true;
+    };//try_set_energy_cal lamda
     
     
+    
+    
+    // Limit the total amount of work searching for irregular energy calibrations, for files with
+    //  many records (each record may try ~3000 candidate calibrations).
+    const size_t max_cal_search_attempts = 100000;
+    size_t num_cal_search_attempts = 0;
     
     for( size_t j = 0; j < recordstarts.size(); ++j )
     {
@@ -664,16 +715,18 @@ bool SpecFile::load_from_binary_exploranium( std::istream &input )
       if( is135v1
          && (meas->energy_calibration_->type() != EnergyCalType::Polynomial)
          && (record_size > 1024*2)    //Require record size to be at least 2048 bytes
-         && (record_size < 5*1024) )  //
+         && (record_size < 5*1024)  //
+         && (num_cal_search_attempts < max_cal_search_attempts) )
       {
-        for( size_t i = 0; (i + 12) <= (record_size - 1024*2); ++i )
+        for( size_t i = 0; ((i + 12) <= (record_size - 1024*2))
+                           && (num_cal_search_attempts < max_cal_search_attempts); ++i )
         {
+          ++num_cal_search_attempts;
           vector<float> cal = {0.0f, 0.0f, 0.0f};
           memcpy( &(cal[0]), data + 1 + i, 12 );
 
-          set_energy_cal( nchannels, cal, meas );
-
-          if( meas->energy_calibration_->type() != EnergyCalType::InvalidEquationType )
+          if( try_set_energy_cal( nchannels, cal, meas )
+             && (meas->energy_calibration_->type() != EnergyCalType::InvalidEquationType) )
           {
             string msg = "Irregular GR energy calibration apparently found.";
 #if(PERFORM_DEVELOPER_CHECKS && !SpecUtils_BUILD_FUZZING_TESTS)

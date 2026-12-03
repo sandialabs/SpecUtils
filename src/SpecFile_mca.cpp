@@ -81,7 +81,7 @@ bool SpecFile::load_from_amptek_mca( std::istream &input )
   
   const istream::pos_type orig_pos = input.tellg();
   
-  char firstline[18];
+  char firstline[18] = { '\0' }; //zero-initialize, since file may be shorter than 17 bytes
   input.read( firstline, 17 );
   firstline[17] = '\0';
   

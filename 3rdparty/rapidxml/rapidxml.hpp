@@ -1641,7 +1641,9 @@ namespace rapidxml
       template<class StopPred, int Flags>
       static void skip(Ch *&text, Ch * const text_end )
       {
-        assert( (text+1) <= text_end );
+        // In sloppy mode, callers (e.g., parse_node -> parse_node_contents) may return with
+        //  `text == text_end` for a truncated buffer, which is handled by the clamp below.
+        assert( text <= text_end );
         if( (text+1) >= text_end )
           text = text_end - 1;  //shouldn't be needed, but jic
         

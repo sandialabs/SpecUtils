@@ -371,8 +371,14 @@ void SpecFile::load_cnf_embedded_files( CAMInputOutput::CAMIO &reader )
 {
   // Each embedded CNF can embed its own background, so we walk the chain with a loop, rather
   //  than recursion; the count limit guards against a ZIP that (maliciously) contains itself.
-  const size_t max_embedded_files = 64;
+  // These limits bound the CPU and memory a crafted file (e.g., a chain of nested, highly
+  //  compressed, files) can cause us to use.
+  const size_t max_embedded_files = 64;  //Real files have been seen with more than a dozen embedded backgrounds
   const size_t max_embedded_size = 64*1024*1024;
+  // Each embedded file is decompressed, parsed, and freed, one at a time, so this mostly bounds
+  //  CPU time (real files have been seen with ~13 embedded files of a few MB each).
+  const size_t max_total_embedded_size = 256*1024*1024;
+  size_t total_embedded_size = 0;
 
   CAMInputOutput::CAMIO embedded_reader; //Owns the data of the CNF currently being looked at
   CAMInputOutput::CAMIO *current = &reader;
@@ -389,6 +395,10 @@ void SpecFile::load_cnf_embedded_files( CAMInputOutput::CAMIO &reader )
       if( file.uncompressedSize > max_embedded_size )
         throw runtime_error( "it is too large ("
                              + std::to_string(file.uncompressedSize) + " bytes)" );
+      
+      total_embedded_size += file.uncompressedSize;
+      if( total_embedded_size > max_total_embedded_size )
+        throw runtime_error( "total size of embedded files is too large" );
 
       vector<uint8_t> file_bits;
       if( file.compressionMethod == 8 )
