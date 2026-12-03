@@ -333,12 +333,14 @@ if( SpecUtils_USE_BOOST_SPIRIT OR PERFORM_DEVELOPER_CHECKS )
     target_link_libraries( SpecUtils PUBLIC Boost::system Boost::spirit Boost::fusion Boost::algorithm Boost::functional Boost::crc )
   
   else( DEFINED boost_SOURCE_DIR )
-    find_package( Boost REQUIRED COMPONENTS system ${boost_libs_required} )
+    # Only Boost headers are needed.  Boost.System has been header-only since 1.69, and Boost 1.89
+    #  removed its stub library, so requesting the `system` component would fail there.
+    find_package( Boost REQUIRED ${boost_libs_required} )
     if( NOT Boost_FOUND )
       message(FATAL_ERROR "Couldnt Find Boost")
     endif( NOT Boost_FOUND )
     
-    target_link_libraries( SpecUtils PUBLIC Boost::system )
+    target_link_libraries( SpecUtils PUBLIC Boost::headers )
   endif( DEFINED boost_SOURCE_DIR )
 endif( SpecUtils_USE_BOOST_SPIRIT OR PERFORM_DEVELOPER_CHECKS )
 
@@ -368,11 +370,14 @@ if( SpecUtils_USE_WT_THREADPOOL )
     # We'll need to pick up all the includes Wt/WApplication will require
     target_link_libraries( SpecUtils PUBLIC Boost::any Boost::asio Boost::signals2 )
   else( DEFINED wt_SOURCE_DIR )
-    if( NOT Wt_INCLUDE_DIR OR NOT Wt_FOUND )
+    if( TARGET Wt::Wt )
+      # Wt 4, found with `find_package( wt CONFIG )`
+      target_link_libraries( SpecUtils PUBLIC Wt::Wt )
+    elseif( NOT Wt_INCLUDE_DIR OR NOT Wt_FOUND )
       message( FATAL "Wt not found; either find before adding SpecUtils, or set SpecUtils_USE_WT_THREADPOOL OFF" )
-    else( NOT Wt_INCLUDE_DIR OR NOT Wt_FOUND )
+    else()
       target_include_directories( SpecUtils PUBLIC ${Wt_INCLUDE_DIR} )
-    endif( NOT Wt_INCLUDE_DIR OR NOT Wt_FOUND )
+    endif()
   endif( DEFINED wt_SOURCE_DIR )
 elseif( NOT SpecUtils_USING_NO_THREADING )
   find_package(Threads REQUIRED)
