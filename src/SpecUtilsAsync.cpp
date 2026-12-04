@@ -322,8 +322,9 @@ namespace SpecUtilsAsync
       //  posted function would execute at a time.  This means if we were to post to this strand
       //  and create a ThreadPool from within another ThreadPools workers, things will deadlock.
       //  So instead, because WIOService inherits from boost::asio::io_service we will use
-      //  `boost::asio::io_service::post` to post the work
-      io.boost::asio::io_service::post( [this,worker](){
+      //  `boost::asio::post` to post the work straight to the io_service (the member
+      //  `io_service::post` was removed in Boost 1.87).
+      boost::asio::post( io, [this,worker](){
         this->dowork(worker);
       } );
     }else
