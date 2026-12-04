@@ -23,7 +23,9 @@ if( BUILD_AS_LOCAL_SERVER AND (CMAKE_GENERATOR STREQUAL "Xcode") )
 endif( BUILD_AS_LOCAL_SERVER AND (CMAKE_GENERATOR STREQUAL "Xcode") )
 
 if( PERFORM_DEVELOPER_CHECKS )
-  find_package( Boost REQUIRED system )
+  # Only Boost headers are needed; Boost 1.89 removed the Boost.System stub library, so
+  #  requesting the `system` component fails there.
+  find_package( Boost REQUIRED )
 
   if( NOT Boost_FOUND )
     message(FATAL_ERROR "Couldnt Find Boost")
@@ -219,7 +221,7 @@ endif( SpecUtils_C_BINDINGS )
 
 if( PERFORM_DEVELOPER_CHECKS AND (Boost_VERSION VERSION_GREATER_EQUAL "1.81.0") )
   add_executable( test_hash test_hash.cpp )
-  target_link_libraries( test_hash PRIVATE SpecUtils Boost::system )
+  target_link_libraries( test_hash PRIVATE SpecUtils Boost::headers )
   target_include_directories( test_hash PUBLIC ../3rdparty )
   add_test(
     NAME test_hash
