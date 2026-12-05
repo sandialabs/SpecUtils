@@ -783,12 +783,12 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
             channel_counts->insert( channel_counts->end(), begin(linefloats), end(linefloats) );
           }
 
+          // More than 64k channels means this isnt an ASCII SPC file (e.g., it's a TXT or CSV spectrum
+          //  file, which can have many numeric lines); continuing would re-enter this branch for every
+          //  following numeric line, which is quadratic in the number of lines.
           assert( channel_counts );
           if( channel_counts->size() > (64*1024 + 1) )
-          {
-            meas->parse_warnings_.push_back( "Exceeded max of 64k channels for IAEA SPC file; skipping further channels" );
-            break;
-          }
+            throw runtime_error( "Exceeded max of 64k channels for IAEA SPC file" );
         }//while( SpecUtils::safe_get_line( input, line, 64*1024 ) )
         
         if( (Length > 1) && channel_counts && (size_t(Length) != channel_counts->size()) )

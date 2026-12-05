@@ -1094,6 +1094,10 @@ bool SpecFile::load_from_pcf( std::istream &input )
   
   const istream::pos_type orig_pos = input.tellg();
   
+  // We restore the callers exception mask when we leave, as other parsers may be tried on this
+  //  same stream after us (e.g., the Python bindings auto-detection), and they expect it to not throw.
+  const istream::iostate orig_exceptions = input.exceptions();
+  
   try
   {
     input.exceptions( ios::failbit | ios::badbit );
@@ -2079,6 +2083,7 @@ bool SpecFile::load_from_pcf( std::istream &input )
     }//if( !passthrough() )
   }catch( std::exception & )
   {
+    input.exceptions( orig_exceptions );
     input.clear();
     input.seekg( orig_pos, ios::beg );
     
@@ -2087,6 +2092,8 @@ bool SpecFile::load_from_pcf( std::istream &input )
     reset();
     return false;
   }//try / catch
+  
+  input.exceptions( orig_exceptions );
   
   return true;
 }//bool load_from_pcf( std::istream& istr )
