@@ -1,4 +1,5 @@
 # From https://github.com/wjakob/nanobind_example/blob/5ce5ce57143a469e92d9ebaee9c47949ee77caa8/.github/workflows/wheels.yml
+#  The Python package is defined by pyproject.toml at the repository root (its CMake project is bindings/python).
 
 name: Wheels
 
@@ -17,20 +18,29 @@ jobs:
     name: Build SDist
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         submodules: true
 
     - name: Build SDist
-      run: pipx run build --sdist ./bindings/python
+      run: pipx run build --sdist .
 
     - name: Check metadata
-      run: pipx run twine check ./bindings/python/dist/*
+      run: pipx run twine check dist/*
+
+    # Platforms without a wheel (and `pip install --no-binary`) build from the SDist, so make sure
+    #  it is complete enough to compile, and passes the tests.
+    - name: Build and test from SDist
+      run: |
+        python3 -m venv "$RUNNER_TEMP/sdist-venv"
+        "$RUNNER_TEMP/sdist-venv/bin/pip" install --verbose dist/*.tar.gz
+        cd "$RUNNER_TEMP"
+        "$RUNNER_TEMP/sdist-venv/bin/python" -m unittest discover "$GITHUB_WORKSPACE/bindings/python/tests"
 
     - uses: actions/upload-artifact@v6
       with:
         name: dist-sdist
-        path: bindings/python/dist/*.tar.gz
+        path: dist/*.tar.gz
 
 
   build_wheels:
@@ -39,19 +49,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, windows-2022]
+        # ubuntu-24.04-arm gives Linux aarch64 (manylinux and musllinux) wheels, and
+        #  windows-11-arm gives Windows ARM64 wheels; both native, so the tests run too.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-2022, windows-11-arm]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         submodules: true
 
-    - uses: pypa/cibuildwheel@v3.3.1
+    - uses: pypa/cibuildwheel@v4.3.5
       env:
         CIBW_ARCHS_MACOS: "universal2"
         CIBW_ENABLE: "pypy"
-      with:
-        package-dir: ./bindings/python
 
     - name: Verify clean directory
       run: git diff --exit-code
@@ -72,16 +82,14 @@ jobs:
         os: [macos-15, macos-26]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         submodules: true
 
-    - uses: pypa/cibuildwheel@v3.3.1
+    - uses: pypa/cibuildwheel@v4.3.5
       env:
         CIBW_ARCHS_MACOS: "universal2"
         CIBW_ENABLE: "pypy"
-      with:
-        package-dir: ./bindings/python
 
     - name: Verify clean directory
       run: git diff --exit-code
@@ -98,7 +106,6 @@ jobs:
     permissions:
       id-token: write  # IMPORTANT: this permission is mandatory for trusted publishing
     steps:
-    - uses: actions/setup-python@v5
     - uses: actions/download-artifact@v7
       with:
         pattern: dist-*
@@ -107,7 +114,7 @@ jobs:
     - shell: bash
       run: |
         pwd
-        ls
+        ls dist
 
     - uses: pypa/gh-action-pypi-publish@release/v1
       with:
@@ -122,8 +129,10 @@ jobs:
         [
           {"artifact-name": "dist-sdist", "release-asset-name": "specutils-python-sdist.zip"},
           {"artifact-name": "dist-ubuntu-latest", "release-asset-name": "specutils-python-wheels-linux-x86_64.zip"},
+          {"artifact-name": "dist-ubuntu-24.04-arm", "release-asset-name": "specutils-python-wheels-linux-aarch64.zip"},
           {"artifact-name": "dist-macos-14", "release-asset-name": "specutils-python-wheels-macos-universal2.zip"},
-          {"artifact-name": "dist-windows-2022", "release-asset-name": "specutils-python-wheels-windows-x86_64.zip"}
+          {"artifact-name": "dist-windows-2022", "release-asset-name": "specutils-python-wheels-windows-x86_64.zip"},
+          {"artifact-name": "dist-windows-11-arm", "release-asset-name": "specutils-python-wheels-windows-arm64.zip"}
         ]
     permissions:
       contents: write

@@ -1,7 +1,7 @@
 # Gamma Spectrum file utilities
 
 [SpecUtils](https://github.com/sandialabs/SpecUtils) is a library for reading, manipulating, and exporting spectrum files produced by RadioIsotope Identification Devices (RIIDs), Radiation Portal Monitors (RPMs), radiation search systems, Personal Radiation Detectors (PRDs), and many laboratory detection systems.
-It opens [N42](https://www.nist.gov/programs-projects/ansiieee-n4242-standard) (2006 and 2012 formats), [SPE](https://inis.iaea.org/collection/NCLCollectionStore/_Public/32/042/32042415.pdf), [SPC](https://web.archive.org/web/20160418031030/www.ortec-online.com/download/ortec-software-file-structure-manual.pdf), CSV, TXT, [PCF](https://www.osti.gov/biblio/1378172-pcf-file-format), [DAT](https://www.aseg.org.au/sites/default/files/gr-135.pdf), and many more files; altogether much more than a 100 file format variants.  This library lets you either programmatically access and/or modify the parsed information, or you can save it to any of 13 different formats, or create spectrum files from scratch.
+It opens [N42](https://www.nist.gov/programs-projects/ansiieee-n4242-standard) (2006 and 2012 formats), [SPE](https://inis.iaea.org/collection/NCLCollectionStore/_Public/32/042/32042415.pdf), [SPC](https://web.archive.org/web/20160418031030/www.ortec-online.com/download/ortec-software-file-structure-manual.pdf), CSV, TXT, [PCF](https://www.osti.gov/biblio/1378172-pcf-file-format), [DAT](https://www.aseg.org.au/sites/default/files/gr-135.pdf), and many more files; altogether much more than a 100 file format variants.  This library lets you either programmatically access and/or modify the parsed information, or you can save it to any of more than a dozen different formats, or create spectrum files from scratch.
 
 
 This package is a Python wrapper around the C++ [SpecUtils](https://github.com/sandialabs/SpecUtils) library, with the bindings created using [nanobind](https://github.com/wjakob/nanobind).  [SpecUtils](https://github.com/sandialabs/SpecUtils) is primarily developed as part of [InterSpec](https://github.com/sandialabs/InterSpec/), but is also used by [Cambio](https://github.com/sandialabs/Cambio/), and a number of other projects.
@@ -71,17 +71,20 @@ python
 ```
 
 
+Pre-built wheels are available for Linux (x86_64 and aarch64, glibc and musl), macOS (universal2), and Windows (x86, x64, and ARM64).
+On other platforms pip compiles the package from source, which needs a C++17 compiler, and on Linux/macOS the zlib development headers (e.g., `zlib1g-dev` on Debian/Ubuntu, `zlib-dev` on Alpine); CMake is fetched automatically if not present.
+
 Or instead, you can compile from source yourself, with something like:
 ```
 git clone https://github.com/sandialabs/SpecUtils.git SpecUtils
 
-# Optionsally make/use a virtual environment
+# Optionally make/use a virtual environment
 mkdir my_venv
 python3 -m venv my_venv
 source my_venv/bin/activate  # Windows PowerShell: .\my_venv\Scripts\Activate.ps1
 
-# Compile and install the bindings
-pip install --use-feature=in-tree-build SpecUtils/bindings/python
+# Compile and install the bindings (the Python package is defined by SpecUtils/pyproject.toml)
+pip install ./SpecUtils
 
 # Use the package
 python

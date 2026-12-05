@@ -1,0 +1,77 @@
+# Python bindings (bindings/python); this file is at the repository root so the
+#  source distribution contains the C++ library the bindings compile against.
+#  Build/install from a checkout with `pip install .`
+
+[build-system]
+requires = ["scikit-build-core >=0.11", "nanobind >=2.0", "typing-extensions >= 4.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "SandiaSpecUtils"
+version = "0.0.12"
+description = "Read, write, and manipulate gamma-ray and neutron spectrum files (N42, SPE, SPC, PCF, CNF, and 100+ other formats)"
+readme = "bindings/python/README.md"
+requires-python = ">=3.9"
+license = "LGPL-2.1-or-later"
+license-files = ["LICENSE.txt"]
+authors = [
+    { name = "Will Johnson", email = "wcjohns@sandia.gov" },
+]
+keywords = ["gamma spectroscopy", "radiation detection", "N42", "spectrum file", "RIID"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/sandialabs/SpecUtils"
+Issues = "https://github.com/sandialabs/SpecUtils/issues"
+
+
+[tool.scikit-build]
+# Protect the configuration against future changes in scikit-build-core
+minimum-version = "build-system.requires"
+
+cmake.source-dir = "bindings/python"
+
+# Setuptools-style build caching in a local directory
+build-dir = "build/{wheel_tag}"
+
+# Build stable ABI wheels for CPython 3.12+
+wheel.py-api = "cp312"
+
+# The SDist must hold everything the build reads (CMakeLists.txt, SpecUtils/, src/, 3rdparty/,
+#  the d3_resources files embedded in the library, bindings/python/), but not the other bindings,
+#  C++ tests, or examples.
+#  Patterns use .gitignore syntax: a leading "/" anchors to the repository root.
+sdist.exclude = [
+    "/.github/",
+    "bindings/c/",
+    "bindings/csharp/",
+    "bindings/java/",
+    "bindings/node/",
+    "bindings/swig/",
+    "bindings/wasm/",
+    "d3_resources/PlaywrightTests/",
+    "d3_resources/d3-slim-build/",
+    "d3_resources/example_*",
+    "d3_resources/index.html",
+    "/examples/",
+    "/fuzz_test/",
+    "/regression_test/",
+    "/unit_tests/",
+]
+
+[tool.cibuildwheel]
+# Necessary to see build output from the actual compilation
+build-verbosity = 1
+
+# Run the unit tests to ensure that the package was correctly built
+test-command = "python -m unittest discover {project}/bindings/python/tests"
+
+# Needed for full C++17 support
+[tool.cibuildwheel.macos.environment]
+MACOSX_DEPLOYMENT_TARGET = "10.14"

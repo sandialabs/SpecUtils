@@ -49,6 +49,25 @@ class TestSpecUtilsBasic(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             SpecUtils.SpecFile().loadFileFromStream(NonSeekable(data), "passthrough.n42")
 
+    def test_stream_auto_parser_fallback(self):
+        # With no usable file extension, loadFileFromStream tries each parser in turn on the same
+        #  stream; formats tried after PCF used to fail (the PCF parser left stream exceptions
+        #  enabled), and TXT made the ASCII SPC parser take quadratic time.
+        script_dir = Path(__file__).parent.resolve()
+        file_path = os.path.join(script_dir, "..", "examples", "passthrough.n42")
+        orig = SpecUtils.SpecFile()
+        orig.loadFile(file_path, SpecUtils.ParserType.Auto)
+        samples = sorted(orig.sampleNumbers())[:2]
+
+        for fmt in ("SpeIaea", "Asc", "Txt", "Csv", "Pcf", "N42_2012"):
+            out = io.BytesIO()
+            orig.writeToStream(out, samples, orig.detectorNames(), getattr(SpecUtils.SaveSpectrumAsType, fmt))
+            for name in ("noextension", "spectrum.bin"):
+                with self.subTest(format=fmt, name=name):
+                    spec = SpecUtils.SpecFile()
+                    spec.loadFileFromStream(io.BytesIO(out.getvalue()), name)
+                    self.assertGreater(spec.numMeasurements(), 0)
+
     def test_load_save_file(self):
         script_dir = Path(__file__).parent.resolve()
         file_path = os.path.join(script_dir, "..", "examples", "passthrough.n42")

@@ -52,6 +52,7 @@ static_assert( SpecUtils_D3_SUPPORT_FILE_STATIC,
 #include <algorithm>
 #include <sstream>
 #include <cctype>
+#include <cstring>
 
 #include <nanobind/nanobind.h>
 
@@ -547,6 +548,7 @@ private:
     }
 
     auto reset_stream = [&]() {
+      input.exceptions( std::ios::goodbit ); // in case a failed parser left exceptions enabled
       input.clear();
       input.seekg( start_off, std::ios_base::beg );
     };
@@ -561,7 +563,8 @@ private:
          triedOrtecLM = false, triedMicroRaider = false, triedAram = false,
          triedTka = false, triedMultiAct = false, triedPhd = false,
          triedLzs = false, triedXmlScanData = false, triedJson = false,
-         tried_gxml = false, triedRadiaCode = false, tried_uri = false;
+         tried_gxml = false, triedRadiaCode = false, tried_uri = false,
+         triedAspectSpc = false, triedAsc = false, triedMpa = false;
 
     auto try_spc = [&]() -> bool {
       // Match `load_spc_file`: choose parser based on the first byte.
@@ -592,6 +595,52 @@ private:
     if( orig_file_ending.empty() )
       orig_file_ending = pseudo_filename;
 
+    // Match `load_spectraline_file`: choose the variant by file extension, or else by the first
+    //  bytes, then fall back to the others.  Called after `orig_file_ending` is lower-cased.
+    auto try_spectraline = [&]() -> bool {
+      using LoadFcn = bool (SpecUtils::SpecFile::*)( std::istream & );
+      const LoadFcn spe = &SpecUtils::SpecFile::load_from_spectraline_spe;
+      const LoadFcn spex = &SpecUtils::SpecFile::load_from_spectraline_spex;
+      const LoadFcn spef = &SpecUtils::SpecFile::load_from_spectraline_spef;
+      const LoadFcn sps = &SpecUtils::SpecFile::load_from_spectraline_sps;
+      const LoadFcn iec = &SpecUtils::SpecFile::load_from_spectraline_iec;
+
+      reset_stream();
+      char head[16] = { 0 };
+      input.read( head, sizeof(head) );
+      const std::streamsize head_n = input.gcount();
+      const unsigned char *uhead = reinterpret_cast<const unsigned char *>( head );
+
+      const std::string &ext = orig_file_ending;
+      std::vector<LoadFcn> order{ spe, spex, spef, sps, iec };
+      if( ext == "spex" )
+        order = { spex, spe, spef };
+      else if( ext == "spef" )
+        order = { spef, spe, spex };
+      else if( ext == "sps" )
+        order = { sps };
+      else if( ext == "iec" )
+        order = { iec };
+      else if( (ext == "spe") || (ext == "txt") )
+        order = { spe, spex, spef, sps, iec };
+      else if( (head_n >= 2) && (uhead[0] == 0xFF) && (uhead[1] == 0xFE) )
+        order = { spex, spe, spef };
+      else if( (head_n >= 16) && (std::memcmp(head, "<START SPECTRUM ", 16) == 0) )
+        order = { spef, spe, spex };
+      else if( (head_n >= 4) && (head[0] == 0x00) && (head[1] == 0x04) && (head[2] == 0x00) && (head[3] == 0x00) )
+        order = { sps };
+      else if( (head_n >= 4) && (std::memcmp(head, "A004", 4) == 0) )
+        order = { iec };
+
+      for( const LoadFcn fcn : order )
+      {
+        reset_stream();
+        if( (info->*fcn)( input ) )
+          return true;
+      }
+      return false;
+    };
+
     if( !orig_file_ending.empty() )
     {
       const size_t period_pos = orig_file_ending.find_last_of( '.' );
@@ -618,6 +667,10 @@ private:
         triedSpc = true;
         success = try_parser( [&]() { return try_spc(); } );
         if( success ) goto done;
+
+        triedAspectSpc = true;
+        success = try_parser( [&]() { return info->load_from_aspect_spc( input ); } );
+        if( success ) goto done;
       }
 
       if( orig_file_ending=="n42" || orig_file_ending=="xml"
@@ -642,7 +695,15 @@ private:
         if( success ) goto done;
 
         triedSpectraLine = true;
-        success = try_parser( [&]() { return info->load_from_spectraline_spe( input ); } );
+        success = try_parser( [&]() { return try_spectraline(); } );
+        if( success ) goto done;
+      }
+
+      if( orig_file_ending=="spex" || orig_file_ending=="spef"
+          || orig_file_ending=="sps" || orig_file_ending=="iec" )
+      {
+        triedSpectraLine = true;
+        success = try_parser( [&]() { return try_spectraline(); } );
         if( success ) goto done;
       }
 
@@ -650,6 +711,13 @@ private:
       {
         triedTka = true;
         success = try_parser( [&]() { return info->load_from_tka( input ); } );
+        if( success ) goto done;
+      }
+
+      if( orig_file_ending=="asc" )
+      {
+        triedAsc = true;
+        success = try_parser( [&]() { return info->load_from_asc( input ); } );
         if( success ) goto done;
       }
 
@@ -757,6 +825,13 @@ private:
         if( success ) goto done;
       }
 
+      if( orig_file_ending == "mpa" )
+      {
+        triedMpa = true;
+        success = try_parser( [&]() { return info->load_from_mpa( input ); } );
+        if( success ) goto done;
+      }
+
 #if( SpecUtils_ENABLE_URI_SPECTRA )
       if( istarts_with_ascii(pseudo_filename, "raddata://") || (orig_file_ending == "uri") )
       {
@@ -785,6 +860,9 @@ private:
     if( !success && !triedIaea )
       success = try_parser( [&]() { return info->load_from_iaea( input ); } );
 
+    if( !success && !triedAsc )
+      success = try_parser( [&]() { return info->load_from_asc( input ); } );
+
     if( !success && !triedSPM )
       success = try_parser( [&]() { return info->load_from_spectroscopic_daily_file( input ); } );
 
@@ -812,7 +890,7 @@ private:
       success = try_parser( [&]() { return info->load_from_aram( input ); } );
 
     if( !success && !triedSpectraLine )
-      success = try_parser( [&]() { return info->load_from_spectraline_spe( input ); } );
+      success = try_parser( [&]() { return try_spectraline(); } );
 
     if( !success && !triedTka )
       success = try_parser( [&]() { return info->load_from_tka( input ); } );
@@ -838,6 +916,9 @@ private:
     if( !success && !tried_gxml )
       success = try_parser( [&]() { return info->load_from_caen_gxml( input ); } );
 
+    if( !success && !triedAspectSpc )
+      success = try_parser( [&]() { return info->load_from_aspect_spc( input ); } );
+
 #if( SpecUtils_ENABLE_URI_SPECTRA )
     if( !success && !tried_uri )
       success = try_parser( [&]() { return info->load_from_uri( input ); } );
@@ -845,6 +926,9 @@ private:
 
     if( !success && !triedRadiaCode )
       success = try_parser( [&]() { return info->load_from_radiacode( input ); } );
+
+    if( !success && !triedMpa )
+      success = try_parser( [&]() { return info->load_from_mpa( input ); } );
 
 done:
     if( success && info->num_measurements() )
@@ -924,6 +1008,41 @@ bool loadFromOrtecListmode_wrapper(SpecUtils::SpecFile* info, py::object pystrea
 bool loadFromSpectralineSpe_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
     PythonInputStream input(pystream);
     return info->load_from_spectraline_spe(input);
+}
+
+bool loadFromSpectralineSpex_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_spectraline_spex(input);
+}
+
+bool loadFromSpectralineSpef_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_spectraline_spef(input);
+}
+
+bool loadFromSpectralineSps_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_spectraline_sps(input);
+}
+
+bool loadFromSpectralineIec_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_spectraline_iec(input);
+}
+
+bool loadFromAspectSpc_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_aspect_spc(input);
+}
+
+bool loadFromAsc_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_asc(input);
+}
+
+bool loadFromMpa_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_mpa(input);
 }
 
 bool loadFromTka_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
@@ -1919,6 +2038,7 @@ py::enum_<SpecUtils::EnergyCalType>(m, "EnergyCalType")
     .value("ProcessedFurther", SpecUtils::Measurement::DerivedDataProperties::ProcessedFurther)
     .value("BackgroundSubtracted", SpecUtils::Measurement::DerivedDataProperties::BackgroundSubtracted)
     .value("IsBackground", SpecUtils::Measurement::DerivedDataProperties::IsBackground)
+    .value("SumOfOtherDetectors", SpecUtils::Measurement::DerivedDataProperties::SumOfOtherDetectors)
     .export_values();
 
 
@@ -2187,6 +2307,20 @@ m.def("polynomialCoefToFullRangeFraction",
          "Load Ortec listmode format data from input stream")
     .def("loadFromSpectralineSpe", &loadFromSpectralineSpe_wrapper, "input"_a,
          "Load SpectraLine/LSRM .spe format data from input stream")
+    .def("loadFromSpectralineSpex", &loadFromSpectralineSpex_wrapper, "input"_a,
+         "Load SpectraLine/LSRM .spex (UTF-16LE) format data from input stream")
+    .def("loadFromSpectralineSpef", &loadFromSpectralineSpef_wrapper, "input"_a,
+         "Load SpectraLine .spef (foreground + background) format data from input stream")
+    .def("loadFromSpectralineSps", &loadFromSpectralineSps_wrapper, "input"_a,
+         "Load SpectraLine/GreenStar .sps binary format data from input stream")
+    .def("loadFromSpectralineIec", &loadFromSpectralineIec_wrapper, "input"_a,
+         "Load IEC 61455 ASCII (.iec) format data from input stream")
+    .def("loadFromAspectSpc", &loadFromAspectSpc_wrapper, "input"_a,
+         "Load Aspect .spc format data from input stream")
+    .def("loadFromAsc", &loadFromAsc_wrapper, "input"_a,
+         "Load GADRAS ASCII (.asc) format data from input stream")
+    .def("loadFromMpa", &loadFromMpa_wrapper, "input"_a,
+         "Load FAST ComTec .mpa format data from input stream")
     .def("loadFromTka", &loadFromTka_wrapper, "input"_a,
          "Load TKA format data from input stream")
     .def("loadFromMultiact", &loadFromMultiact_wrapper, "input"_a,

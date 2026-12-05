@@ -25,7 +25,8 @@ if (NOT SKBUILD)
   message(FATAL_ERROR "\
   This CMake file is must be executed using 'scikit-build'. 
   If you are a user trying to install this package, please use the command
-  below, which will install all necessary build dependencies, compile
+  below, from the root of the SpecUtils repository (where pyproject.toml is),
+  which will install all necessary build dependencies, compile
   the package in an isolated environment, and then install it.
   =====================================================================
    $ pip install .
@@ -84,10 +85,15 @@ target_link_libraries( PySpecUtils PUBLIC SpecUtils )
 install(TARGETS PySpecUtils LIBRARY DESTINATION SpecUtils)
 install(FILES __init__.py DESTINATION SpecUtils) 
 
+# Type stubs (and the PEP 561 marker), so IDEs and type checkers see the API
 nanobind_add_stub(
   SpecUtils_stub
     MODULE SpecUtils
     OUTPUT SpecUtils.pyi
+    MARKER_FILE py.typed
     PYTHON_PATH $<TARGET_FILE_DIR:PySpecUtils>
     DEPENDS PySpecUtils
 )
+
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/SpecUtils.pyi ${CMAKE_CURRENT_BINARY_DIR}/py.typed
+        DESTINATION SpecUtils)
