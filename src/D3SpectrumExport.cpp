@@ -81,7 +81,10 @@ namespace
   
   const char * SPECTRUM_CHART_SETUP_JS = "var ondatachange=function(e,t,c){\"data\"===e.value?t.setData(c,!0):t.setData(null,!0)},onyscalechange=function(e,t){var c=e.value;\"lin\"===c?t.setLinearY():\"log\"===c?t.setLogY():\"sqrt\"===c&&t.setSqrtY()},ongridychange=function(e,t){t.setGridY(e.checked)},ongridxchange=function(e,t){t.setGridX(e.checked)},onrefgammachange=function(e,t,c){console.log(c);for(var n=[],o=0;o<e.options.length;o++){var s=e.options[o];if(s.selected){var a=-1;c.forEach(function(e,t){e&&e.parent&&e.parent===s.value&&(a=t)}),-1!==a&&n.push(c[a])}}t.setReferenceLines(n)},setShowMouseStats=function(e,t){t.setShowMouseStats(e.checked)},setCompactXAxis=function(e,t){t.setCompactXAxis(e.checked)},setAdjustYAxisPadding=function(e,t){t.setAdjustYAxisPadding(e.checked,e.checked?5:60)},setWheelScrollYAxis=function(e,t){t.setWheelScrollYAxis(e.checked)},setShowAnimation=function(e,t){t.setShowAnimation(e.checked)},setAnimationDuration=function(e,t){t.setAnimationDuration(e)},setShowLegend=function(e,t){t.setShowLegend(e.checked)},setShowUserLabels=function(e,t){t.setShowUserLabels(e.checked)},setShowPeakLabels=function(e,t){t.setShowPeakLabels(e.checked)},setShowNuclideNames=function(e,t){t.setShowNuclideNames(e.checked)},setShowNuclideEnergies=function(e,t){t.setShowNuclideEnergies(e.checked)},setComptonEdge=function(e,t){t.setComptonEdge(e.checked)},setComptonPeaks=function(e,t){t.setComptonPeaks(e.checked)},setComptonPeakAngle=function(e,t){t.setComptonPeakAngle(e)},setEscapePeaks=function(e,t){t.setEscapePeaks(e.checked)},setSumPeaks=function(e,t){t.setSumPeaks(e.checked)},showForegroundPeaks=function(e,t){t.setShowPeaks(0,e.checked)},showTitle=function(e,t){t.setTitle(e.checked?\"Simple Chart\":null)},setXRangeArrows=function(e,t){t.setXRangeArrows(e.checked)},setShowXAxisSliderChart=function(e,t){t.setShowXAxisSliderChart(e.checked)},setShowSpectrumScaleFactorWidget=function(e,t){t.setShowSpectrumScaleFactorWidget(e.checked)},setBackgroundSubtract=function(e,t){t.setBackgroundSubtract(e.checked)};";
   
-  //Taken from the rapidxml.hpp that Wt uses
+  // Taken from the rapidxml.hpp that Wt uses, with its E1-EF range (which let F0/F1 through)
+  //  corrected, and surrogates (ED A0-BF) and F4 80-8F added.  When copying, an invalid sequence
+  //  becomes one U+FFFD (or '?' for an ASCII control character), and U+FFFE/U+FFFF (not allowed in
+  //  XML, so would break an exported SVG) become U+FFFD.
   template <class Ch>
   void copy_check_utf8( const Ch *& src, Ch *& dest )
   {
@@ -91,7 +94,7 @@ namespace
     
     assert( src );
     size_t src_len;
-    for( src_len = 0; src[src_len] && src_len < 4; ++src_len )
+    for( src_len = 0; (src_len < 4) && src[src_len]; ++src_len )
     {
     }
     assert( src_len );
@@ -130,6 +133,16 @@ namespace
             (unsigned char)src[2] <= 0xBF) &&
            (0x80 <= (unsigned char)src[3] &&
             (unsigned char)src[3] <= 0xBF)
+           ) ||
+          (
+           // F4 80-8F 80-BF 80-BF
+           ((unsigned char)src[0] == 0xF4) &&
+           (0x80 <= (unsigned char)src[1] &&
+            (unsigned char)src[1] <= 0x8F) &&
+           (0x80 <= (unsigned char)src[2] &&
+            (unsigned char)src[2] <= 0xBF) &&
+           (0x80 <= (unsigned char)src[3] &&
+            (unsigned char)src[3] <= 0xBF)
            ))
         legal = true;
       
@@ -146,11 +159,19 @@ namespace
             (unsigned char)src[2] <= 0xBF)
            ) ||
           (
-           // E1-EF 80-BF 80-BF
-           (0xE1 <= (unsigned char)src[0] &&
-            (unsigned char)src[0] <= 0xF1) &&
+           // E1-EC 80-BF 80-BF, or EE-EF 80-BF 80-BF
+           (((0xE1 <= (unsigned char)src[0]) && ((unsigned char)src[0] <= 0xEC))
+            || ((0xEE <= (unsigned char)src[0]) && ((unsigned char)src[0] <= 0xEF))) &&
            (0x80 <= (unsigned char)src[1] &&
             (unsigned char)src[1] <= 0xBF) &&
+           (0x80 <= (unsigned char)src[2] &&
+            (unsigned char)src[2] <= 0xBF)
+           ) ||
+          (
+           // ED 80-9F 80-BF (i.e., not the U+D800-U+DFFF surrogates)
+           ((unsigned char)src[0] == 0xED) &&
+           (0x80 <= (unsigned char)src[1] &&
+            (unsigned char)src[1] <= 0x9F) &&
            (0x80 <= (unsigned char)src[2] &&
             (unsigned char)src[2] <= 0xBF)
            ))
@@ -187,6 +208,15 @@ namespace
                (unsigned char)src[2] == 0xa9)) {
                 *dest++ = '\n';
                 src += length;
+              } else if( ((unsigned char)src[0] == 0xef)
+                        && ((unsigned char)src[1] == 0xbf)
+                        && (((unsigned char)src[2] == 0xbe) || ((unsigned char)src[2] == 0xbf)) )
+              {
+                // U+FFFE or U+FFFF -> U+FFFD
+                *dest++ = (Ch)0xef;
+                *dest++ = (Ch)0xbf;
+                *dest++ = (Ch)0xbd;
+                src += length;
               } else
                 for (unsigned i = 0; i < length; ++i)
                   *dest++ = *src++;
@@ -201,28 +231,29 @@ namespace
       }
     }else  //if( legal )
     {
+      // Skip only the lead byte and the continuation bytes that follow it, so a valid character (or
+      //  ASCII) right after an invalid byte is kept
+      unsigned num_bad = 1;
+      while( (num_bad < length) && (((unsigned char)src[num_bad] & 0xC0) == 0x80) )
+        ++num_bad;
+      
       if( dest )
       {
-        if( length >= 3 )
-        { 
+        if( (unsigned char)src[0] <= 0x7F )
+        {
+          *dest++ = '?';  // an ASCII control character
+        }else
+        {
           /* insert U+FFFD, the replacement character */
           *dest++ = (Ch)0xef;
           *dest++ = (Ch)0xbf;
           *dest++ = (Ch)0xbd;
-          src += length;
-        }else
-        {
-          for (unsigned i = 0; i < length; ++i)
-          {
-            *dest++ = '?';
-            src++;
-          }
         }
+        src += num_bad;
       }else
       {
-        //const Ch *problem_src = src;
-        src += length;
-        throw runtime_error( "Invalid UTF-8 sequence" /* + const_cast<Ch *>(problem_src)*/ );
+        src += num_bad;
+        throw runtime_error( "Invalid UTF-8 sequence" );
       }//if( dest )
     }//if( legal ) / else
   }//void copy_check_utf8
@@ -234,9 +265,6 @@ namespace
     for (const char *c = text.c_str(); *c;) {
       assert( c <= (text.c_str() + text.size()) );
       char *b = buf;
-      // but copy_check_utf8() does not declare the following ranges illegal:
-      //  U+D800-U+DFFF
-      //  U+FFFE-U+FFFF
       copy_check_utf8<char>(c, b);
       assert( c <= (text.c_str() + text.size()) );
       assert( (b - buf) <= 4 );
@@ -248,57 +276,111 @@ namespace
   }
   
   
-  /// This function is probably pretty specialized for just legend text, and is hugely inefficient
+  /// The text for a spectrum title in the chart JSON: escape_json_text(...), with spaces trimmed from the ends
   string escape_text( const string &input )
   {
-    stringstream sout;
-    sanitize_unicode( sout, input );
-    
-    //ToDo: implement, or call out to EscapeOStream.C/.h ...
-    string answer = sout.str();
-    
-    //Get rid of spaces and newlines on either side of txt
-    SpecUtils::trim( answer );
-    
-    // Escape for safe insertion into HTML/JSON string contexts.
-    //  We'll use a whitelist approach: only allow printable ASCII that is safe, and
-    //  HTML-entity-encode everything else that could be used for injection.
-    string escaped;
-    escaped.reserve( answer.size() );
-    for( const char c : answer )
+    // Trims after escaping (which makes tabs and newlines spaces), rather than using SpecUtils::trim,
+    //  whose `std::isspace` depends on the locale, and may count the 0xA0 byte that ends a multi-byte
+    //  character (e.g., "à" is C3 A0) as a space.
+    const string answer = D3SpectrumExport::escape_json_text( input );
+    const size_t first = answer.find_first_not_of( ' ' );
+    if( first == string::npos )
+      return "";
+    return answer.substr( first, answer.find_last_not_of( ' ' ) + 1 - first );
+  }//escape_text(...)
+  
+  
+  /** Escapes text for HTML element content, or a quoted attribute value. */
+  string html_escape( const string &text )
+  {
+    string answer;
+    answer.reserve( text.size() );
+    for( const char c : text )
     {
       switch( c )
       {
-        case '&':  escaped += "&amp;";  break;
-        case '<':  escaped += "&lt;";   break;
-        case '>':  escaped += "&gt;";   break;
-        case '"':  escaped += "&#34;";  break;
-        case '\'': escaped += "&#39;";  break;
-        case '\\': escaped += "&#92;";  break;
-        case '/':  escaped += "&#47;";  break;  // prevent closing script tags
-        case '`':  escaped += "&#96;";  break;  // prevent template literals
-        case '\n': escaped += " ";      break;
-        case '\r': escaped += " ";      break;
-        case '\t': escaped += " ";      break;
-        default:
-          // Allow printable ASCII (space through tilde), encode control chars
-          if( c >= 0x20 && c <= 0x7E )
-            escaped += c;
-          else
-            escaped += "&#" + std::to_string(static_cast<unsigned char>(c)) + ";";
-          break;
-      }//switch( c )
-    }//for( const char c : answer )
-    answer = escaped;
+        case '&':  answer += "&amp;";  break;
+        case '<':  answer += "&lt;";   break;
+        case '>':  answer += "&gt;";   break;
+        case '"':  answer += "&quot;"; break;
+        case '\'': answer += "&#39;";  break;
+        default:   answer += c;        break;
+      }
+    }
+    return answer;
+  }//html_escape(...)
+  
+  
+  /** Runs sanitize_unicode(...) on the text, then writes each character as `escape(c)` returns it,
+   or unchanged where that returns nullptr.  DEL is dropped (sanitize_unicode(...) already turned
+   the other control characters into '?'), and the bytes of multi-byte characters pass through.
+   */
+  template<class EscapeFcn>
+  string sanitize_and_escape( const string &text, EscapeFcn escape )
+  {
+    stringstream sanitized;
+    sanitize_unicode( sanitized, text );
+    
+    string answer;
+    for( const char c : sanitized.str() )
+    {
+      if( const char * const replacement = escape( c ) )
+        answer += replacement;
+      else if( (c >= 0x20 && c <= 0x7E) || (static_cast<unsigned char>(c) >= 0x80) )
+        answer += c;
+    }
     
     return answer;
-  }
+  }//sanitize_and_escape(...)
+  
+  
+  /** Returns the text as a double-quoted JavaScript string literal that is safe inside a <script>:
+   quotes, `<`, `>` and `&` are written as \u escapes, so the script gets the original characters.
+   */
+  string js_string_literal( const string &text )
+  {
+    return "\"" + sanitize_and_escape( text, []( const char c ) -> const char * {
+      switch( c )
+      {
+        case '\\': return "\\\\";
+        case '"':  return "\\u0022";
+        case '\'': return "\\u0027";
+        case '<':  return "\\u003C";
+        case '>':  return "\\u003E";
+        case '&':  return "\\u0026";
+        case '\n': return "\\n";
+        case '\r': return "\\r";
+        case '\t': return "\\t";
+        default:   return nullptr;
+      }
+    } ) + "\"";
+  }//js_string_literal(...)
   
 }//namespace
 
 
 namespace D3SpectrumExport
 {
+  std::string escape_json_text( const std::string &input )
+  {
+    // `&`, `<` and `>` become HTML entities, so the text stays inert wherever the JSON ends up,
+    //  including inside a <script> after being parsed and re-serialized (as batch reports do);
+    //  SpectrumChartD3.unescapeText(...) turns them back into characters for display.
+    return sanitize_and_escape( input, []( const char c ) -> const char * {
+      switch( c )
+      {
+        case '&':  return "&amp;";
+        case '<':  return "&lt;";
+        case '>':  return "&gt;";
+        case '"':  return "\\\"";
+        case '\\': return "\\\\";
+        case '\n': case '\r': case '\t': return " ";
+        default:   return nullptr;
+      }
+    } );
+  }//escape_json_text(...)
+  
+  
 #if( SpecUtils_BUILD_FUZZING_TESTS )
   std::string escape_text_test( const std::string &input )
   {
@@ -410,7 +492,8 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
     
     ostr << "<!DOCTYPE html><html>" << endline;
     ostr << "<head>" << endline;
-    ostr << "<title>" << title << "</title>" << endline;
+    ostr << "<meta charset=\"utf-8\">" << endline;
+    ostr << "<title>" << html_escape( title ) << "</title>" << endline;
     
     
 #if( SpecUtils_D3_SUPPORT_FILE_STATIC )
@@ -455,9 +538,9 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
   {
     ostr << "var spec_chart_" << div_name
     << " = new SpectrumChartD3('" << div_name << "', {"
-    << "'title': '" << chart_title << "'"
-    << ", 'xlabel':'" << x_axis_title
-    << "', 'ylabel':'" << y_axis_title << "'"
+    << "'title': " << js_string_literal( chart_title )
+    << ", 'xlabel': " << js_string_literal( x_axis_title )
+    << ", 'ylabel': " << js_string_literal( y_axis_title )
     << "});\r\n";
     return ostr.good();
   }//write_js_for_chart(...)
@@ -592,7 +675,11 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
       {
         if( numberOfLines )
           reference_json += ",";
-        reference_json += iter->second;
+        
+        // `<` can only be inside a JSON string, where "\u003C" is the same; keeps "</script>" out
+        string line_json = iter->second;
+        SpecUtils::ireplace_all( line_json, "<", "\\u003C" );
+        reference_json += line_json;
         ++numberOfLines;
       }
       
@@ -632,7 +719,7 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
     << "<select onchange=\"ondatachange(this,spec_chart_" << div_id << ",data_" << div_id << ")\">" << endline
     << "<option value=\"none\">none</option>" << endline
     << "<option value=\"data\" selected>"
-    << options.m_dataTitle
+    << html_escape( options.m_dataTitle )
     << "</option></select></label>" << endline << endline;
     
     
@@ -704,7 +791,8 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
       for( map<string,string>::const_iterator iter = options.m_reference_lines_json.begin();
           iter != options.m_reference_lines_json.end(); ++iter )
       {
-        ostr << "<option value=\"" << iter->first << "\" selected>" << iter->first << "</option>" << endline;
+        const string name = html_escape( iter->first );
+        ostr << "<option value=\"" << name << "\" selected>" << name << "</option>" << endline;
       }
       
       ostr << "</select>" << endline;

@@ -64,11 +64,20 @@ namespace D3SpectrumExport
    An annotated example of what would be written is:
    { "title": "Line Title", "peaks":"[...]", "liveTime": 300, "realTime": 320, "neutrons": 0,
       "lineColor": "black", "x": [0, 2.93, 5.86, ..., 3000], "y": [0,1,10,...0], "yScaleFactor": 1.0 }
+   "title" is written using `escape_json_text(...)`.
    */
   bool write_spectrum_data_js( std::ostream &ostr,
                                const SpecUtils::Measurement &meas,
                                const D3SpectrumOptions &options,
                                const size_t specID, const int backgroundID );
+
+  /** Returns `text` ready to go between the double quotes of a JSON string in the chart's data (e.g., a
+   peak label): invalid UTF-8 is replaced, `"` and `\` are escaped, tabs and newlines become spaces,
+   other control characters are removed or become '?', and `&`, `<` and `>` become `&amp;`, `&lt;`
+   and `&gt;` - so the JSON can not close a <script>, even after being parsed and re-serialized.
+   `SpectrumChartD3.unescapeText(...)` turns these entities back into characters for display.
+   */
+  std::string escape_json_text( const std::string &text );
 
   /** Writes a single template-histogram JSON object (a strict subset of the spectrum JSON:
       `title`, `lineColor`, `xeqn` or `x`, `y`, `yScaleFactor`).
@@ -186,10 +195,7 @@ namespace D3SpectrumExport
      */
     std::string peak_color;
     
-    /** If empty, title from Measurement will be used, but if non-empty, will override Measurement.
-     
-     This is hopefully a temporary over-ride until proper escaping is implemented.
-     */
+    /** If empty, title from Measurement will be used, but if non-empty, will override Measurement. */
     std::string title;
     
     /** The y-axis scale factor to use for displaying the spectrum.

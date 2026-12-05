@@ -847,8 +847,10 @@ SpectrumChartD3.prototype.getStaticSvg = function(){
     if( this.peakInfo )
       this.peakInfo.style("display", "none");
     
+    // innerHTML serializes as HTML, which writes U+00A0 as `&nbsp;` - not defined in standalone SVG (XML)
+    const svgContent = this.svg.node().innerHTML.toString().replace( /&nbsp;/g, '&#160;' );
     let svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg"' + ' width="'  + w + '"' + ' height="' + h + '"' + '>'
-                    + svgDefs + this.svg.node().innerHTML.toString() +'</svg>';
+                    + svgDefs + svgContent +'</svg>';
     
     // Restore what was hidden above
     if( this.sliderChart && this.size.sliderChartHeight )
@@ -4495,7 +4497,7 @@ SpectrumChartD3.prototype.updateLegend = function() {
     const neutsum = spectrum.neutrons;
 
     const nsum = sf*spectrum.dataSum;
-    const e = addEntry( (spectrum.title ? spectrum.title : ("Spectrum " + (i+1)))
+    const e = addEntry( SpectrumChartD3.spectrumTitle( spectrum, i )
                         + " (" + nsum.toFixed(nsum > 1000 ? 0 : 1) + " counts)" );
     const thisentry = e.entry, thistxt = e.text, txtStart = e.txtStart;
 
@@ -4621,7 +4623,7 @@ SpectrumChartD3.prototype.updateLegend = function() {
     const sf = ((typeof template.yScaleFactor === "number") ? template.yScaleFactor : 1);
     const nsum = sf * (template.dataSum || 0);
     const defaultTitle = (self.options.txt.templateDefaultTitle || "Template");
-    const e = addEntry( (template.title ? template.title : (defaultTitle + " " + (i+1)))
+    const e = addEntry( SpectrumChartD3.spectrumTitle( template, i, defaultTitle )
                         + " (" + nsum.toFixed(nsum > 1000 ? 0 : 1) + " counts)" );
 
     // Filled swatch, matching the stacked-area fill
@@ -6523,7 +6525,7 @@ SpectrumChartD3.prototype.drawPeakLabels = function( labelinfos ) {
 
     let labelRows = [];
     if( self.options.showUserLabels && info.userLabel && info.userLabel.length )
-      labelRows.push( info.userLabel );
+      labelRows.push( SpectrumChartD3.unescapeText( info.userLabel ) );
     
     if( self.options.showPeakLabels )
       labelRows.push( info.energy.toFixed(2) + " keV" );
@@ -8167,7 +8169,7 @@ SpectrumChartD3.prototype.updateGammaSum = function() {
       backSF = spectrumScaleFactor;
     }
     
-    const title = spectrum.title ? spectrum.title : ("Spectrum " + (i+1));
+    const title = SpectrumChartD3.spectrumTitle( spectrum, i );
     if (spectrumScaleFactor != null && spectrumScaleFactor !== -1)
       countsText = title + ": " + spectrumGammaCount.toFixed(2);
     // No "scaled by" note for a missing or sentinel (-1) scale factor
@@ -8443,7 +8445,7 @@ SpectrumChartD3.prototype.displayPeakInfo = function(info, clientX) {
   createPeakInfoText(text, self.options.txt.mean, info.mean + " keV");
   
   if (areMultipleSpectrumPeaksShown)
-    createPeakInfoText(text, self.options.txt.spectrum, self.rawData.spectra[info.spectrumIndex].title || ("Spectrum " + (info.spectrumIndex + 1)));
+    createPeakInfoText(text, self.options.txt.spectrum, SpectrumChartD3.spectrumTitle( self.rawData.spectra[info.spectrumIndex], info.spectrumIndex ));
     
   const width = text.node().getBoundingClientRect().width + 10; // + 10 for right padding
   rect.attr('width', width);
@@ -8669,12 +8671,26 @@ SpectrumChartD3.prototype.areMultipleSpectrumPeaksShown = function() {
          && (this.rawData.spectra.filter( (s) => s.peaks && s.peaks.length && this._peaksDrawnFor(s) ).length > 1);
 }
 
+/** Text from the chart's JSON (titles, peak labels), for display as text (never as HTML).
+ D3SpectrumExport::escape_json_text(...) sends `&`, `<` and `>` as HTML entities; this turns them back into characters. */
+SpectrumChartD3.unescapeText = function( text ) {
+  return text.replace( /&(amp|lt|gt);/g, (m, e) => ({ amp: "&", lt: "<", gt: ">" })[e] );
+};
+
+/** A spectrum's (or template's) title for display as text, or "<defaultTitle> <n>" ("Spectrum <n>" by
+ default) if it has none. */
+SpectrumChartD3.spectrumTitle = function( spectrum, index, defaultTitle ) {
+  if( !spectrum || !spectrum.title )
+    return (defaultTitle || "Spectrum") + " " + (index + 1);
+  return SpectrumChartD3.unescapeText( spectrum.title );
+};
+
 /** Returns the (first) spectrum with the given ID, or null (undefined if there are no spectra). */
 /* The spectra's titles, with "Spectrum <n>" for untitled ones; undefined with no spectrum data. */
 SpectrumChartD3.prototype.getSpectrumTitles = function() {
   if( !this.hasSpectrumData() )
     return;
-  return this.rawData.spectra.map( (spectrum, i) => spectrum.title ? spectrum.title : ("Spectrum " + (i + 1)) );
+  return this.rawData.spectra.map( (spectrum, i) => SpectrumChartD3.spectrumTitle( spectrum, i ) );
 };
 
 SpectrumChartD3.prototype.getSpectrumByID = function(id) {
