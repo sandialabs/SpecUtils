@@ -86,6 +86,10 @@ SpectrumChartD3 = function(elem, options) {
     { name: 'showNuclideNames', type: 'boolean', default: false },
     { name: 'showNuclideEnergies', type: 'boolean', default: false },
     { name: 'showLegend', type: 'boolean', default: true },
+    { name: 'legendShowsTitles', type: 'boolean', default: false },
+    { name: 'compactLegend', type: 'boolean', default: false },
+    { name: 'legendMaxWidthFrac', type: 'number', default: 0.3, min: 0.05, max: 1 }, // max legend line width, as fraction of chart
+    { name: 'legendMaxWidthPx', type: 'number', default: 320, min: 50 },             //  and in px; the smaller is used
     { name: 'scaleBackgroundSecondary', type: 'boolean', default: false },
     { name: 'noEventsToServer', type: 'boolean', default: false },
     
@@ -981,6 +985,13 @@ SpectrumChartD3.prototype.setLocalizations = function( input, isInitialDef ) {
     sumFromTo: "{1} to {2} keV",
     comptonPeakAngle: "{1}° Compton Peak",
     templateDefaultTitle: "Template",
+    legendCounts: "({1} counts)",
+    legendTipCounts: "Counts: {1}",
+    neutronsInTime: "{1} neutrons in {2} s",
+    legendShowTitles: "Show spectrum titles",
+    legendShowTypes: "Show foreground/background",
+    legendCompact: "Compact legend",
+    legendExpand: "Show legend details",
     candidates: "Candidates:",
     useArrowsToSelect: "(use ↑ and ↓ to select)",
   };
@@ -1543,8 +1554,12 @@ SpectrumChartD3.prototype.handleResize = function( dontRedraw ) {
     legx = ((legx+bb.width) > this.cx) ? (this.cx - bb.width - this.padding.right - 20*this.size.nYScalers) : legx;
     legy = ((legy+bb.height) > this.cy) ? (this.cy - bb.height) : legy;
     
-    this.legend.attr("transform", "translate(" + Math.max(0,legx) + "," + Math.max(legy,0) + ")" );
+    this.legend.attr("transform", "translate(" + Math.max(0,legx) + "," + Math.max(legy, SpectrumChartD3.legendHeaderHeight) + ")" );
   }
+
+  // The legend's maximum width depends on the chart's width
+  if( this.legend && (this._legendMaxLineW !== this._legendMaxLineWidth()) )
+    this.updateLegend();
 
   if( this.options.showXAxisSliderChart ){ 
     self.drawXAxisSliderChart(); 
@@ -4362,48 +4377,235 @@ SpectrumChartD3.prototype.setShowMouseStats = function(d) {
 }
 
 /** -------------- Legend -------------- */
+
+/* A formatted number without trailing zeros after its decimal point (before any exponent); e.g., "0.8000"
+ gives "0.8", "300.0" gives "300", and "1.20e+4" gives "1.2e+4". */
+SpectrumChartD3.trimZeros = function( str ){
+  return str.replace( /(\.\d*?)0+(?=$|e|E)/, "$1" ).replace( /\.(?=$|e|E)/, "" );
+};
+
+/* `val.toPrecision(ndig)` without trailing zeros; e.g., (0.8,4) gives "0.8" (not "0.8000"), (300,4) gives "300",
+ and (12000,3) gives "1.2e+4". */
+SpectrumChartD3.toTrimmedPrecision = function( val, ndig ){
+  return SpectrumChartD3.trimZeros( val.toPrecision( ndig ) );
+};
+
+/** Formats a rate as compactly as is still useful, to at most two or three significant figures (without trailing
+ zeros), followed by `unit` (e.g., "cps"): "5.2E-3 cps", "0.5 cps", "3.2 cps", "45 cps", "456 cps", "3.2 kcps",
+ "14.1E6 cps". */
+/** Formats a number of counts compactly, to 4 significant figures without trailing zeros or digit grouping,
+ using an exponent at 10000 or more: "523", "52.35", "9999", "1.2E4", "2.621E6". */
+SpectrumChartD3.compactCounts = function( val ){
+  const a = Math.abs( val );
+  if( !isFinite(val) || (a === 0) )
+    return String( val );
+  const str = ((a >= 9999.5) || (a < 0.001)) ? val.toExponential(3) : val.toPrecision(4);
+  return SpectrumChartD3.trimZeros( str ).replace( "e+", "E" ).replace( "e", "E" );
+};
+
+SpectrumChartD3.compactRate = function( val, unit ){
+  const a = Math.abs( val );
+  const fmt = function( v ){
+    return SpectrumChartD3.trimZeros( (Math.abs(v) < 99.95) ? v.toFixed(1) : v.toFixed(0) );
+  };
+  let num;
+  if( !isFinite(val) || (a === 0) )
+    num = String( val );
+  else if( a < 0.00995 )
+    num = SpectrumChartD3.trimZeros( val.toExponential(1) ).replace( "e", "E" ).replace( "+", "" );
+  else if( a < 0.995 )
+    num = SpectrumChartD3.toTrimmedPrecision( val, 2 );
+  else if( a < 999.5 )
+    num = fmt( val );
+  else if( a < 999.5E3 )
+    return fmt( val / 1000 ) + " k" + unit;
+  else {
+    let exp = 3*Math.floor( Math.log10(a) / 3 );
+    if( (a / Math.pow(10, exp)) >= 999.5 )
+      exp += 3;
+    num = fmt( val / Math.pow(10, exp) ) + "E" + exp;
+  }
+  return num + " " + unit;
+};
+
+/* Tells the legend if the mouse is over it (or it was touched); in title mode, entries then show their count rate. */
+SpectrumChartD3.prototype._setLegendHover = function( hover ){
+  hover = Boolean( hover );
+  if( this._legendHovered === hover )
+    return;
+  this._legendHovered = hover;
+  if( this.legend && this._legendHoverChanged )
+    this._legendHoverChanged();
+};
+
+/* The user-perceived characters of `text`, so text isn't cut between a character and its combining marks
+ (or within an emoji sequence): from `Intl.Segmenter`, if the browser has it, otherwise code points with combining
+ marks and zero-width-joined characters kept with the character before them. */
+SpectrumChartD3.graphemes = function( text ){
+  if( (typeof Intl === "object") && (typeof Intl.Segmenter === "function") )
+    return Array.from( new Intl.Segmenter( undefined, { granularity: "grapheme" } ).segment( text ),
+                       function(s){ return s.segment; } );
+
+  let joins = null;
+  try{ joins = new RegExp( "^[\\p{M}\\u200D]$", "u" ); }catch( e ){ }  // Unicode property escapes may be missing
+
+  const clusters = [];
+  Array.from( text ).forEach( function(c){
+    const n = clusters.length;
+    if( n && joins && (joins.test(c) || clusters[n-1].endsWith("\u200D")) )
+      clusters[n-1] += c;
+    else
+      clusters.push( c );
+  } );
+  return clusters;
+};
+
+/* Sets `tspan` to `text`, removing characters from the middle of the text (replaced by "…") as needed so it
+ is at most `maxPx` wide.  About a third of the kept characters come from the end of the text, so a file
+ extension and sample numbers survive.  Returns true if the text was shortened.  Text that can't be measured
+ (e.g., the chart is hidden) is left whole. */
+SpectrumChartD3.prototype._fitTextMiddle = function( tspan, text, maxPx ){
+  tspan.text( text );
+  const node = tspan.node();
+  const fullW = node.getComputedTextLength();
+  if( !(fullW > maxPx) )
+    return false;
+
+  // The legend is rebuilt often (e.g., while dragging a scale-factor slider), so remember results
+  const key = Math.round(maxPx) + "|" + Math.round(fullW) + "|" + text;
+  if( !this._legendFitCache || (this._legendFitCache.size > 64) )
+    this._legendFitCache = new Map();
+
+  let best = this._legendFitCache.get( key );
+  if( best === undefined ){
+    const chars = SpectrumChartD3.graphemes( text );
+    const trial = function( nkeep ){
+      const ntail = Math.floor( nkeep / 3 );
+      return chars.slice( 0, nkeep - ntail ).join("").trimEnd() + "…"
+             + chars.slice( chars.length - ntail ).join("").trimStart();
+    };
+
+    // Binary search for the most characters we can keep
+    best = "…";
+    let lo = 1, hi = chars.length - 1;
+    while( lo <= hi ){
+      const mid = (lo + hi) >> 1;
+      const str = trial( mid );
+      tspan.text( str );
+      if( node.getComputedTextLength() <= maxPx ){
+        best = str;
+        lo = mid + 1;
+      }else{
+        hi = mid - 1;
+      }
+    }//while( binary search )
+
+    this._legendFitCache.set( key, best );
+  }//if( not cached )
+
+  tspan.text( best );
+  return true;
+};//_fitTextMiddle(...)
+
+
+/* The widest (in px) the first line of a legend entry (its label and counts) may be. */
+SpectrumChartD3.prototype._legendMaxLineWidth = function(){
+  return Math.max( 100, Math.min( this.options.legendMaxWidthFrac * this.size.width, this.options.legendMaxWidthPx ) );
+};
+
+
+/* Height of the legend's header bar (drag handle and buttons).  The bar is shown, on hover, just above the
+ legend box so it doesn't cover any entries; so the legend is kept at least this far from the top of the chart. */
+SpectrumChartD3.legendHeaderHeight = 20;
+
+/* SVG path data for a `w` by `h` rectangle with corners of radius `r`, except the top corners are square if
+ `squareTop`, and the bottom ones if `squareBottom`. */
+SpectrumChartD3.roundedRectPath = function( w, h, r, squareTop, squareBottom ){
+  r = Math.max( 0, Math.min( r, 0.5*w, 0.5*h ) );
+  const rt = squareTop ? 0 : r, rb = squareBottom ? 0 : r;
+  const arc = function( rad, dx, dy ){ return rad ? ("a" + rad + "," + rad + " 0 0 1 " + dx + "," + dy) : ""; };
+  return "M" + rt + ",0H" + (w - rt) + arc( rt, rt, rt )
+       + "V" + (h - rb) + arc( rb, -rb, rb )
+       + "H" + rb + arc( rb, -rb, -rb )
+       + "V" + rt + arc( rt, rt, -rt ) + "Z";
+};
+
+/* Draws the legend's background box and header bar at their current size.  The header bar is drawn on top of
+ the box, so where they meet, the box has square top corners while the header is shown, and the header always
+ has square bottom corners; the box's border continues around the header's top and sides. */
+SpectrumChartD3.prototype._drawLegendBox = function(){
+  if( !this.legendBox || !this.legendHeader )
+    return;
+  const sz = this.legendBoxSize;
+  const headerShown = (this.legendHeader.style("display") !== "none");
+  this.legendBox.attr( "d", SpectrumChartD3.roundedRectPath( sz.w, sz.h, 5, headerShown, false ) );
+  const hh = SpectrumChartD3.legendHeaderHeight, r = Math.min( 5, 0.5*sz.w, 0.5*hh );
+  this.legendHeader.select(".legendHeader")
+      .attr( "d", SpectrumChartD3.roundedRectPath( sz.w, hh, r, false, true ) );
+  this.legendHeader.select(".legendHeaderBorder")
+      .attr( "d", "M0," + hh + "V" + r + "a" + r + "," + r + " 0 0 1 " + r + "," + (-r)
+                  + "H" + (sz.w - r) + "a" + r + "," + r + " 0 0 1 " + r + "," + r + "V" + hh );
+};
+
+
 SpectrumChartD3.prototype.updateLegend = function() {
-  var self = this;
-  
+  const self = this;
+
   if( !this.options.showLegend || !self.hasAnyData() ) {
     if( this.legend ) {
       this.legend.remove();
       this.legend = null;
       this.legendBox = null;
       this.legBody = null;
+      this.legendHeader = null;
       this.legendHeaderClose = null;
+      this.legendTitlesBtn = null;
+      this.legendCompactBtn = null;
+      this._legendHovered = false;
+      this._legendHoverChanged = null;
       // No 'legendClosed' emit, since options.showLegend isn't changing
     }
     return;
   }
-  
+
   if( !this.legend ) {
 
     const moveleg = function(){ self._moveLegendDrag(); };
+    const showHeader = function(){
+      if( self.dragging_plot || self.zooming_plot || !self.legendHeader )
+        return;
+      self.legendHeader.style("display", null);
+      self._drawLegendBox();
+      self._setLegendHover( true );
+    };
+    const hideHeader = function(){
+      if( self.legendHeader )
+        self.legendHeader.style("display", "none");
+      self._drawLegendBox();
+      self._setLegendHover( false );
+    };
 
     this.legend = d3.select(this.chart).select("svg").append("g")
                       .attr("class", "legend")
-                      .attr("transform","translate(" + (this.cx - 120 - this.padding.right) + ","+ (this.padding.topComputed + 10) + ")");
-    this.legendBox = this.legend.append('rect')
-               .attr("class", "legendBack")
-               .attr('width', "100")
-               .attr('height', "1em")
-               .attr( "rx", "5px")
-               .attr( "ry", "5px");
+                      .attr("transform","translate(" + (this.cx - 120 - this.padding.right) + ","
+                                   + Math.max( SpectrumChartD3.legendHeaderHeight, this.padding.topComputed + 10 ) + ")");
+    // The box and header shapes are set by `_drawLegendBox()`, from `legendBoxSize`
+    this.legendBoxSize = { w: 100, h: 16 };
+    this.legendBox = this.legend.append('path')
+               .attr("class", "legendBack");
     this.legBody = this.legend.append("g")
                        .attr("transform","translate(8,6)");
-                       
-    this.legendHeader = this.legend.append("g"); 
+
+    this.legendHeader = this.legend.append("g")
+               .attr( "transform", "translate(0," + (-SpectrumChartD3.legendHeaderHeight) + ")" );
     this.legendHeader
                .style("display", "none")
-               .append('rect')
+               .append('path')
                .attr("class", "legendHeader")
-               .attr('width', "100px")
-               .attr('height', "20px")
-               .attr( "rx", "5px")
-               .attr( "ry", "5px")
                .style("cursor", "pointer");
-    
+    this.legendHeader.append('path')
+               .attr("class", "legendHeaderBorder");
+
     // Close button
     this.legendHeaderClose = this.legendHeader.append('g').attr("transform","translate(4,4)");
     this.legendHeaderClose.append("rect")
@@ -4413,22 +4615,56 @@ SpectrumChartD3.prototype.updateLegend = function() {
     this.legendHeaderClose.append("path")
         .attr("style", "stroke: white; stroke-width: 1.5px;" )
         .attr("d", "M 2,2 L 10,10 M 10,2 L 2,10");
-    this.legendHeaderClose.on("click", function(){ 
-      self.options.showLegend = false; 
-      self.updateLegend(); 
+    this.legendHeaderClose.on("click", function(){
+      self.options.showLegend = false;
+      self.updateLegend();
       self.WtEmit(self.chart.id, {name: 'legendClosed'} );
-    } ).on("touchend", function(){ 
-      self.options.showLegend = false; 
-      self.updateLegend(); 
+    } ).on("touchend", function(){
+      self.options.showLegend = false;
+      self.updateLegend();
       self.WtEmit(self.chart.id, {name: 'legendClosed'} );
     } );
 
-    this.legend.on("mouseover", function(d){if( !self.dragging_plot && !self.zooming_plot ) self.legendHeader.style("display", null);} )
-      .on("mouseout", function(d){self.legendHeader.style("display", "none");} )
+    // A header button; its glyph and tooltip are set in `updateLegend()`, as they depend on the state
+    const addHeaderBtn = function( onclick ){
+      const btn = self.legendHeader.append('g').style("cursor", "pointer");
+      btn.append("title");
+      btn.append("rect").attr("class", "d3closebut").attr('height', "12").attr('width', "12");
+      btn.append("path").attr("style", "stroke: white; stroke-width: 1.5px; fill: none;");
+      const handler = function(){ SpectrumChartD3.stopEvent(); onclick(); };  // no synthesized click after touchend
+      btn.on("mousedown", function(){ d3.event.stopPropagation(); } )        // don't start a legend drag
+         .on("touchstart", function(){ d3.event.stopPropagation(); } )
+         .on("click", handler )
+         .on("touchend", handler );
+      return btn;
+    };
+
+    // Switches between spectrum titles (e.g., file name and sample numbers) and Foreground/Background labels
+    this.legendTitlesBtn = addHeaderBtn( function(){
+      self.options.legendShowsTitles = !self.options.legendShowsTitles;
+      self.updateLegend();
+      self.WtEmit( self.chart.id, {name: 'legendTitleModeChanged'}, self.options.legendShowsTitles );
+    } );
+    this.legendTitlesBtn.select("path").attr("d", "M 2,2.5 L 10,2.5 M 6,2.5 L 6,10.5");  // a "T"
+
+    // Switches between a compact legend (one line per spectrum) and the full legend
+    this.legendCompactBtn = addHeaderBtn( function(){
+      self.options.compactLegend = !self.options.compactLegend;
+      self.updateLegend();
+      self.WtEmit( self.chart.id, {name: 'legendCompactChanged'}, self.options.compactLegend );
+    } );
+
+    this.legend.on("mouseover", showHeader )
+      .on("mouseout", function(d){
+        // Only hide the header when the mouse leaves the legend (not when moving between its parts)
+        const rel = d3.event.relatedTarget;
+        if( !(rel && self.legend && self.legend.node().contains(rel)) )
+          hideHeader();
+      } )
       .on("mousemove", moveleg)
       .on("touchmove", moveleg)
       .on("wheel", SpectrumChartD3.stopEvent );
-    
+
     function mousedownleg(){
       if (d3.event.defaultPrevented) return;
       if( self.dragging_plot || self.zooming_plot ) return;
@@ -4437,7 +4673,7 @@ SpectrumChartD3.prototype.updateLegend = function() {
       const [x, y] = self._eventClientXY();
       self.legdown = {x: x, y: y, x0: trans[0], y0: trans[1]};
     };
-    
+
     this.legendHeader.on("mouseover", function(d) { if( !self.dragging_plot && !self.zooming_plot ) self.legend.attr("class", "legend activeLegend");} )
       .on("touchstart", function(d) { if( !self.dragging_plot && !self.zooming_plot ) self.legend.attr("class", "legend activeLegend"); } )
       .on("mouseout",  function(d) { if (self.legend) self.legend.attr("class", "legend"); } )
@@ -4449,44 +4685,181 @@ SpectrumChartD3.prototype.updateLegend = function() {
       .on("mousemove.drag", moveleg)
       .on("mouseout.drag", moveleg);
 
-    this.legend.on("touchstart", function(d) { if( !self.dragging_plot && !self.zooming_plot ) self.legendHeader.style("display", null); } )
+    this.legend.on("touchstart", showHeader )
       .on("touchstart.drag", mousedownleg)
-      .on("touchend.drag",  function() 
+      .on("touchend.drag",  function()
       {
       if (!self.legend || !self.legendHeader) {
         self.legdown = null;
         return;
       }
 
-      self.legend.attr("class", "legend"); 
-      window.setTimeout(function() { self.legendHeader.style("display", "none"); }, 1500) 
-      self.legdown = null; 
+      self.legend.attr("class", "legend");
+      window.setTimeout( hideHeader, 1500 );
+      self.legdown = null;
       });
   }
-  
-  var origtrans = d3.transform(this.legend.attr("transform")).translate;
-  var fromRight = this.cx - origtrans[0] - this.legendBox.attr('width');
-  
+
+  const origtrans = d3.transform(this.legend.attr("transform")).translate;
+  const fromRight = this.cx - origtrans[0] - this.legendBoxSize.w;
+
   this.legBody.selectAll("g").remove();
 
-  var ypos = 0;
+  const txt = self.options.txt;
+  const compact = self.options.compactLegend;
+  const maxLineW = self._legendMaxLineWidth();
+  self._legendMaxLineW = maxLineW;  // so a resize knows if the legend needs rebuilding
 
-  // Adds an entry, at ypos, with its title line; returns {entry, text, txtStart}
-  const addEntry = function( title ){
-    const entry = self.legBody.append("g").attr("transform","translate(0," + ypos + ")");
-    const text = entry.append("text").attr("class", "legentry");
-    const titlenode = text.append('svg:tspan').attr('x', "15").text( title );
-    const txtStart = 0.5*titlenode.node().getBBox().height;
-    titlenode.attr('y', txtStart);
-    return { entry: entry, text: text, txtStart: txtStart };
+  const entries = [];
+
+  // Stacks the entries, sizes the legend box and header to them, and positions the header buttons; keeps the
+  //  space to the right of the legend `rightGap`, or what it currently is, if not specified.
+  const layout = function( rightGap ){
+    // Entries are measured without their hit areas, which are then sized to the legend
+    const hits = entries.map( function(entry){ return entry.select("rect.legendEntryHit").style("display", "none"); } );
+    const entryBBs = [];
+    let y = 0;
+    entries.forEach( function(entry){
+      entry.attr( "transform", "translate(0," + y + ")" );
+      const bb = entry.node().getBBox();
+      entryBBs.push( bb );
+      y += bb.height + 5;
+    } );
+
+    const bodyBB = self.legBody.node().getBBox();
+    const w = bodyBB.width + 15;
+
+    // Each entry's hit area spans the width of the legend (the body is offset 8px into it), and half the gap to
+    //  its neighbors, so the mouse stays over an expanded compact entry when its details widen the legend.
+    hits.forEach( function(hit, i){
+      const bb = entryBBs[i];
+      hit.attr( "x", -8 ).attr( "y", bb.y - 2.5 ).attr( "width", w ).attr( "height", bb.height + 5 )
+         .style( "display", null );
+    } );
+    const trans = d3.transform( self.legend.attr("transform") ).translate;
+    const gap = (typeof rightGap === "number") ? rightGap : (self.cx - trans[0] - self.legendBoxSize.w);
+
+    self.legendBoxSize = { w: w, h: bodyBB.height + 10 };
+    self._drawLegendBox();
+
+    // Header buttons, from the right: close, titles/types (if any spectrum has a legend title), compact/full
+    let btnx = w - 16;
+    self.legendHeaderClose.attr( "transform", "translate(" + btnx + ",4)" );
+    self.legendTitlesBtn.style( "display", hasLegendTitles ? null : "none" );
+    if( hasLegendTitles ){
+      btnx -= 16;
+      self.legendTitlesBtn.attr( "transform", "translate(" + btnx + ",4)" );
+    }
+    btnx -= 16;
+    self.legendCompactBtn.attr( "transform", "translate(" + btnx + ",4)" );
+
+    self.legend.attr( "transform", "translate(" + (self.cx - gap - w) + "," + trans[1] + ")" );
+  };//layout(...)
+
+  // Shows `hoverTxt` in `node` while the mouse is over the legend, and `txt` otherwise
+  const setHoverText = function( node, txt, hoverTxt ){
+    hoverEntries.push( function(hover){ node.text( hover ? hoverTxt : txt ); } );
+    node.text( self._legendHovered ? hoverTxt : txt );
   };
 
-  // Adds a line of text below what the entry already has
-  const addLine = function( e, txt ){
-    return e.text.append('svg:tspan').attr('x', "20").attr('y', e.txtStart + e.entry.node().getBBox().height).text( txt );
+  // Adds an entry with its label, shortened in the middle if needed so the line fits in `maxLineW`, followed
+  //  by `countsTxt` (or `hoverTxt` while the mouse is over the legend, if given); `tipLines` are shown in the
+  //  entry's hover tooltip.  Returns {entry, text, txtStart, details}
+  const addEntry = function( label, countsTxt, hoverTxt, tipLines ){
+    const entry = self.legBody.append("g");
+    entry.append("rect").attr("class", "legendEntryHit").style("fill", "none").style("pointer-events", "all");
+    const text = entry.append("text").attr("class", "legentry");
+    const labelnode = text.append('svg:tspan').attr('x', "15");
+    const countsnode = text.append('svg:tspan').text( countsTxt );  // continues on the label's line
+    const labelMaxW = Math.max( 60, maxLineW - 15 - countsnode.node().getComputedTextLength() );
+    const shortened = self._fitTextMiddle( labelnode, label, labelMaxW );
+    const txtStart = 0.5*labelnode.node().getBBox().height;
+    labelnode.attr('y', txtStart);
+    countsnode.attr('y', txtStart);
+
+    if( typeof hoverTxt === "string" )
+      setHoverText( countsnode, countsTxt, hoverTxt );
+
+    const tip = tipLines.slice();
+    if( shortened && !tip.length )
+      tip.push( label );
+    if( tip.length )
+      entry.insert( "title", ":first-child" ).text( tip.join("\n") );
+
+    entries.push( entry );
+    return { entry: entry, text: text, txtStart: txtStart, details: [] };
+  };
+
+  // Adds a line of text below what the entry already has; in a compact legend, it is only shown on hover
+  const addLine = function( e, linetxt ){
+    const line = e.text.append('svg:tspan').attr('x', "20").attr('y', e.txtStart + e.entry.node().getBBox().height).text( linetxt );
+    e.details.push( line );
+    return line;
+  };
+
+  // In a compact legend, hides an entry's detail lines, and shows them while hovered (or tapped, on touch devices)
+  const makeCompact = function( e ){
+    if( !compact || !e.details.length )
+      return;
+
+    let expanded = false, tapStart = null;
+    const setExpanded = function( expand ){
+      expanded = expand;
+      e.details.forEach( function(d){ d.style("display", expand ? null : "none"); } );
+      layout();
+    };
+
+    e.details.forEach( function(d){ d.style("display", "none"); } );
+    e.entry.on("mouseenter", function(){ setExpanded(true); } )
+      .on("mouseleave", function(){ setExpanded(false); } )
+      .on("touchstart.expand", function(){
+        const t = d3.event.touches ? d3.event.touches[0] : null;
+        tapStart = t ? [t.clientX, t.clientY] : null;
+      } )
+      .on("touchend.expand", function(){
+        const t = d3.event.changedTouches ? d3.event.changedTouches[0] : null;
+        if( tapStart && t && ((Math.abs(t.clientX - tapStart[0]) + Math.abs(t.clientY - tapStart[1])) < 10) )
+          setExpanded( !expanded );
+        tapStart = null;
+      } );
+  };//makeCompact(...)
+
+  // Adds an entry for a spectrum or template; its first line is its label, then:
+  //  - showing spectrum types ("Foreground", ...): " (N counts)", or for a compact legend " (R cps)" (if there's
+  //    a live time)
+  //  - showing spectrum titles: nothing, so the label has room, but " (R cps)" (or " (N counts)", if there's no
+  //    live time) while the mouse is over the legend.
+  //  A compact legend also shows a non-unity scale factor on this line.  `nsum` is the scaled counts, and
+  //  `rate` the count rate (or null if unknown).  Returns as `addEntry(...)`.
+  const addSpectrumEntry = function( label, nsum, rate, sf, tipLines ){
+    const nsumStr = SpectrumChartD3.compactCounts( nsum );
+    const countsStr = txt.legendCounts.replace( "{1}", nsumStr );
+    const rateStr = (rate === null) ? "" : SpectrumChartD3.compactRate( rate, txt.cps );
+    const sfStr = (compact && (sf != 1)) ? (" ×" + SpectrumChartD3.toTrimmedPrecision(sf, 3)) : "";
+    const tip = tipLines.concat( [txt.legendTipCounts.replace( "{1}", nsumStr ) + (rateStr ? " (" + rateStr + ")" : "")] );
+    if( !titleMode )
+      return addEntry( label, " " + ((compact && rateStr) ? ("(" + rateStr + ")") : countsStr) + sfStr, undefined, tip );
+    return addEntry( label, sfStr, " " + (rateStr ? "(" + rateStr + ")" : countsStr) + sfStr, tip );
   };
 
   const spectra = self.rawData ? self.rawData.spectra : [];
+  const hasLegendTitles = spectra.some( function(s){ return s && (typeof s.legendTitle === "string") && (s.legendTitle.length > 0); } );
+  const titleMode = (self.options.legendShowsTitles && hasLegendTitles);
+
+  // Updates the entries for whether the mouse is over the legend (see `_setLegendHover(...)`)
+  const hoverEntries = [];
+  self._legendHoverChanged = function(){
+    if( !hoverEntries.length )
+      return;
+    hoverEntries.forEach( function(f){ f( self._legendHovered ); } );
+    layout();
+  };
+
+  // Header button glyphs and tooltips, for the current state
+  self.legendTitlesBtn.select("title").text( self.options.legendShowsTitles ? txt.legendShowTypes : txt.legendShowTitles );
+  self.legendCompactBtn.select("title").text( compact ? txt.legendExpand : txt.legendCompact );
+  self.legendCompactBtn.select("path").attr( "d", compact ? "M 2.5,4.5 L 6,8 L 9.5,4.5" : "M 2.5,8 L 6,4.5 L 9.5,8" );
+
   spectra.forEach( function(spectrum,i){
     if( !spectrum || !spectrum.y || !spectrum.y.length )
       return;
@@ -4495,10 +4868,22 @@ SpectrumChartD3.prototype.updateLegend = function() {
     const lt = spectrum.liveTime;
     const rt = spectrum.realTime;
     const neutsum = spectrum.neutrons;
-
     const nsum = sf*spectrum.dataSum;
-    const e = addEntry( SpectrumChartD3.spectrumTitle( spectrum, i )
-                        + " (" + nsum.toFixed(nsum > 1000 ? 0 : 1) + " counts)" );
+
+    // The label is either the spectrum type ("Foreground", ...), or the legend title (e.g., the file's title,
+    //  or file name and sample numbers), with the other in the tooltip.
+    const typeTitle = SpectrumChartD3.spectrumTitle( spectrum, i, txt.spectrum );
+    const useLegendTitle = self.options.legendShowsTitles && (typeof spectrum.legendTitle === "string")
+                           && (spectrum.legendTitle.length > 0);
+    const label = useLegendTitle ? SpectrumChartD3.unescapeText( spectrum.legendTitle ) : typeTitle;
+    const tipLines = Array.isArray(spectrum.legendInfo)
+                     ? spectrum.legendInfo.filter( (l) => (typeof l === "string") ).map( SpectrumChartD3.unescapeText )
+                     : [];
+    if( useLegendTitle )
+      tipLines.unshift( typeTitle );
+
+    const rate = ((typeof lt === "number") && (lt > 0)) ? (spectrum.dataSum / lt) : null;
+    const e = addSpectrumEntry( label, nsum, rate, sf, tipLines );
     const thisentry = e.entry, thistxt = e.text, txtStart = e.txtStart;
 
     thisentry.append("path")
@@ -4507,27 +4892,26 @@ SpectrumChartD3.prototype.updateLegend = function() {
         .attr("stroke-width", self.options.spectrumLineWidth )
         .attr("d", "M0," + (txtStart - 1) + " L12," + (txtStart - 1) );
 
-    let ltnode, lttxt, dttxt;
+    let ltnode = null;
     if( typeof lt === "number" )
-    {
-      lttxt = self.options.txt.liveTime + ": " + (sf*lt).toPrecision(4) + " s";
-      ltnode = addLine( e, lttxt );
+      ltnode = addLine( e, txt.liveTime + ": " + SpectrumChartD3.toTrimmedPrecision(sf*lt, 4) + " s" );
+
+    // The dead time follows the live time while the mouse is over the legend (always, in a compact legend,
+    //  whose details are only shown on hover)
+    if( ltnode && (typeof rt === "number") && (rt > 0) ){
+      const lttxt = ltnode.text();
+      const ltdttxt = lttxt + " (" + txt.deadTime + ": " + SpectrumChartD3.toTrimmedPrecision(100*(rt - lt) / rt, 3) + "%)";
+      if( compact )
+        ltnode.text( ltdttxt );
+      else
+        setHoverText( ltnode, lttxt, ltdttxt );
     }
 
     if( typeof rt === "number" )
-      addLine( e, self.options.txt.realTime + ": " + (sf*rt).toPrecision(4) + " s" );
+      addLine( e, txt.realTime + ": " + SpectrumChartD3.toTrimmedPrecision(sf*rt, 4) + " s" );
 
-    if( sf != 1 )
-      addLine( e, self.options.txt.scaledBy + " " + sf.toPrecision(4) );
-
-    if( (typeof lt === "number") && (typeof rt === "number") && (rt > 0) && ltnode )
-    {
-      dttxt = self.options.txt.deadTime + ": " + (100*(rt - lt) / rt).toPrecision(3) + "%";
-      // Show dead time on hover (replaced below if there is neutron data)
-      thistxt
-        .on("mouseover", function(){ ltnode.text(dttxt); } )
-        .on("mouseout", function(){ ltnode.text(lttxt); });
-    }
+    if( (sf != 1) && !compact )  // A compact legend shows the scale factor after the counts
+      addLine( e, txt.scaledBy + " " + SpectrumChartD3.toTrimmedPrecision(sf, 4) );
 
     if( typeof neutsum === "number" ){
       const nrt = (typeof spectrum.neutronLiveTime === "number") ? spectrum.neutronLiveTime : (rt > 1.0E-6 ? rt : lt);
@@ -4548,7 +4932,7 @@ SpectrumChartD3.prototype.updateLegend = function() {
           return '' + val.toFixed(0);
       };//toLegendRateStr
 
-      addLine( e, self.options.txt.Neutrons + ": " + toLegendRateStr(neut,3) + (isCps ? " " + self.options.txt.cps : "") );
+      addLine( e, txt.Neutrons + ": " + toLegendRateStr(neut,3) + (isCps ? " " + txt.cps : "") );
 
       // For a foreground/secondary neutron CPS, show how many sigma it is from the background's rate
       if( isCps
@@ -4582,37 +4966,35 @@ SpectrumChartD3.prototype.updateLegend = function() {
           const nsigma = Math.abs(neut - backRate) / sigma;
           const isneg = (neut < backRate);
 
-          thistxt.append('svg:tspan')
+          e.details.push( thistxt.append('svg:tspan')
             .attr('x', "40")
             .attr('y', txtStart + thisentry.node().getBBox().height - 4)
             .attr('style', 'font-size: 75%')
-            .html( "(" + (isneg ? self.options.txt.foreNSigmaBelowBack : self.options.txt.foreNSigmaAboveBack).replace("{1}", toLegendRateStr(nsigma,1)) + ")" );
+            .text( "(" + (isneg ? txt.foreNSigmaBelowBack : txt.foreNSigmaAboveBack).replace("{1}", toLegendRateStr(nsigma,1)) + ")" ) );
         }//if( we have background neutron CPS info )
       }//if( foreground/secondary, and displaying neutron CPS )
 
-      // Total neutron counts, shown on hover
+      // Total neutron counts; shown while the mouse is over the legend (as part of the details, for a compact legend)
       if( isCps ){
-        thisentry.neutinfo = thistxt.append('svg:tspan')
+        const neutinfo = thistxt.append('svg:tspan')
           .attr('x', "40")
           .attr('y', txtStart + thisentry.node().getBBox().height - 5)
-          .attr('style', 'display: none')
-          .text( toLegendRateStr(neutsum,3) + " " + self.options.txt.neutrons + (typeof nrt === "number" ? (" in " + nrt.toPrecision(4) + " s") : "") );
+          .attr('style', 'font-size: 75%')
+          .text( txt.neutronsInTime.replace("{1}", toLegendRateStr(neutsum,3)).replace("{2}", SpectrumChartD3.toTrimmedPrecision(nrt, 4)) );
 
-        thistxt  // replaces the dead-time hover handlers set above
-          .on("mouseover", function(){
-            thisentry.neutinfo.attr('style', 'font-size: 75%' )
-            self.legendBox.attr('height', self.legBody.node().getBBox().height + 10 );
-            if( ltnode && dttxt ) ltnode.text(dttxt);
-          } )
-          .on("mouseout", function(){
-            thisentry.neutinfo.attr('style', 'display: none;')
-            self.legendBox.attr('height', self.legBody.node().getBBox().height + 10 );
-            if( ltnode && lttxt ) ltnode.text(lttxt);
-          });
-       }// if( is CPS instead of sum neutrons )
+        if( compact )
+        {
+          e.details.push( neutinfo );
+        }else
+        {
+          const showNeutInfo = function( hover ){ neutinfo.style( "display", hover ? null : "none" ); };
+          hoverEntries.push( showNeutInfo );
+          showNeutInfo( self._legendHovered );
+        }
+      }// if( is CPS instead of sum neutrons )
     }//if( typeof neut === "number" )
 
-    ypos += thisentry.node().getBBox().height + 5;
+    makeCompact( e );
   });//spectra.forEach
 
   const templates = (self.rawData && self.rawData.templates) ? self.rawData.templates : [];
@@ -4622,9 +5004,10 @@ SpectrumChartD3.prototype.updateLegend = function() {
 
     const sf = ((typeof template.yScaleFactor === "number") ? template.yScaleFactor : 1);
     const nsum = sf * (template.dataSum || 0);
-    const defaultTitle = (self.options.txt.templateDefaultTitle || "Template");
-    const e = addEntry( SpectrumChartD3.spectrumTitle( template, i, defaultTitle )
-                        + " (" + nsum.toFixed(nsum > 1000 ? 0 : 1) + " counts)" );
+    const defaultTitle = (txt.templateDefaultTitle || "Template");
+    const tlt = template.liveTime;
+    const rate = ((typeof tlt === "number") && (tlt > 0)) ? ((template.dataSum || 0) / tlt) : null;
+    const e = addSpectrumEntry( SpectrumChartD3.spectrumTitle( template, i, defaultTitle ), nsum, rate, sf, [] );
 
     // Filled swatch, matching the stacked-area fill
     e.entry.append("rect")
@@ -4636,23 +5019,15 @@ SpectrumChartD3.prototype.updateLegend = function() {
         .attr("fill", template.lineColor ? template.lineColor : "#888888")
         .attr("stroke", "none");
 
-    if( sf != 1 )
-      addLine( e, self.options.txt.scaledBy + " " + sf.toPrecision(4) );
+    if( (sf != 1) && !compact )
+      addLine( e, txt.scaledBy + " " + SpectrumChartD3.toTrimmedPrecision(sf, 4) );
 
-    ypos += e.entry.node().getBBox().height + 5;
+    makeCompact( e );
   } );
 
-  var w = this.legBody.node().getBBox().width + 15;
-  this.legendBox.attr('width', w );
-  this.legendBox.attr('height', this.legBody.node().getBBox().height + 10 );
-  this.legendHeaderClose.attr("transform","translate(" + (w-16) + ",4)");
-  
-  this.legendHeader.select('rect').attr('width', w );
-  this.legendHeader.select('text').attr("x", w/2);
-
   // Keep the space to the right of the legend the same
-  this.legend.attr("transform", "translate(" + (this.cx - fromRight - w) + "," + origtrans[1] + ")" );
-}
+  layout( fromRight );
+}//updateLegend()
 
 /* The client [x,y] of the current mouse or touch event. */
 SpectrumChartD3.prototype._eventClientXY = function(){
@@ -4669,10 +5044,18 @@ SpectrumChartD3.prototype._moveLegendDrag = function(){
   const [x, y] = this._eventClientXY();
   const calculated_x = d3.mouse(this.vis[0][0])[0];
   if( (calculated_x >= -this.padding.leftComputed) && (y >= 0) && (calculated_x <= this.cx) && (y <= this.cy) )
-    this.legend.attr("transform", "translate(" + ((x - this.legdown.x) + this.legdown.x0) + "," + ((y - this.legdown.y) + this.legdown.y0) + ")");
+    this.legend.attr("transform", "translate(" + ((x - this.legdown.x) + this.legdown.x0) + ","
+                       + Math.max( SpectrumChartD3.legendHeaderHeight, (y - this.legdown.y) + this.legdown.y0 ) + ")");
 };
 
 SpectrumChartD3.prototype.setShowLegend = function( show ) { this.options.showLegend = Boolean(show); this.updateLegend(); }
+
+/* Show each spectrum's `legendTitle` (e.g., the file's title, or file name and sample numbers), when it has one,
+ instead of its title (e.g., "Foreground"). */
+SpectrumChartD3.prototype.setLegendShowsTitles = function( show ) { this.options.legendShowsTitles = Boolean(show); this.updateLegend(); }
+
+/* Show one line per spectrum in the legend, with live/real time, neutrons, etc shown on hover. */
+SpectrumChartD3.prototype.setCompactLegend = function( compact ) { this.options.compactLegend = Boolean(compact); this.updateLegend(); }
 
 /** -------------- Y-axis Drawing -------------- */
 /* "Nice" linear tick generator for both axes; returns [{value, major, text}].  nlabel is the approximate
@@ -8169,7 +8552,7 @@ SpectrumChartD3.prototype.updateGammaSum = function() {
       backSF = spectrumScaleFactor;
     }
     
-    const title = SpectrumChartD3.spectrumTitle( spectrum, i );
+    const title = SpectrumChartD3.spectrumTitle( spectrum, i, self.options.txt.spectrum );
     if (spectrumScaleFactor != null && spectrumScaleFactor !== -1)
       countsText = title + ": " + spectrumGammaCount.toFixed(2);
     // No "scaled by" note for a missing or sentinel (-1) scale factor
@@ -8445,7 +8828,7 @@ SpectrumChartD3.prototype.displayPeakInfo = function(info, clientX) {
   createPeakInfoText(text, self.options.txt.mean, info.mean + " keV");
   
   if (areMultipleSpectrumPeaksShown)
-    createPeakInfoText(text, self.options.txt.spectrum, SpectrumChartD3.spectrumTitle( self.rawData.spectra[info.spectrumIndex], info.spectrumIndex ));
+    createPeakInfoText(text, self.options.txt.spectrum, SpectrumChartD3.spectrumTitle( self.rawData.spectra[info.spectrumIndex], info.spectrumIndex, self.options.txt.spectrum ));
     
   const width = text.node().getBoundingClientRect().width + 10; // + 10 for right padding
   rect.attr('width', width);
@@ -8690,7 +9073,7 @@ SpectrumChartD3.spectrumTitle = function( spectrum, index, defaultTitle ) {
 SpectrumChartD3.prototype.getSpectrumTitles = function() {
   if( !this.hasSpectrumData() )
     return;
-  return this.rawData.spectra.map( (spectrum, i) => SpectrumChartD3.spectrumTitle( spectrum, i ) );
+  return this.rawData.spectra.map( (spectrum, i) => SpectrumChartD3.spectrumTitle( spectrum, i, this.options.txt.spectrum ) );
 };
 
 SpectrumChartD3.prototype.getSpectrumByID = function(id) {

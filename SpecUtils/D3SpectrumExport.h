@@ -198,6 +198,16 @@ namespace D3SpectrumExport
     /** If empty, title from Measurement will be used, but if non-empty, will override Measurement. */
     std::string title;
     
+    /** Optional label for the legend (e.g., the spectrum file's title, or filename and sample numbers),
+     shown instead of `title` when the chart's `legendShowsTitles` option is on.  Not written if empty.
+     */
+    std::string legend_title;
+    
+    /** Optional lines of text for the legend entry's hover tooltip (e.g., "File: x.n42", "Samples: 1-5").
+     Not written if empty.
+     */
+    std::vector<std::string> legend_info;
+    
     /** The y-axis scale factor to use for displaying the spectrum.
      This is typically used for live-time normalization of the background
      spectrum to match the foreground live-time.  Ex., if background live-time
@@ -254,6 +264,12 @@ namespace D3SpectrumExport
     bool m_showEscapePeakMarker, m_showComptonPeakMarker, m_showComptonEdgeMarker, m_showSumPeakMarker;
     bool m_backgroundSubtract;
     bool m_allowDragRoiExtent;
+    
+    /** Legend shows each spectrum's `D3SpectrumOptions::legend_title` (when it has one), instead of its title. */
+    bool m_legendShowsTitles;
+    
+    /** Legend shows one line per spectrum, with live/real time, etc shown on hover. */
+    bool m_compactLegend;
     
     float m_xMin, m_xMax; // energy range user is zoomed into
     

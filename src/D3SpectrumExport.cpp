@@ -451,6 +451,8 @@ D3SpectrumChartOptions::D3SpectrumChartOptions(  string title,
   m_showSumPeakMarker( showSumPeakMarker ),
   m_backgroundSubtract( backgroundSubtract ),
   m_allowDragRoiExtent( false ),
+  m_legendShowsTitles( false ),
+  m_compactLegend( false ),
   m_xMin( xMin ), m_xMax( xMax ),
   m_reference_lines_json( refernce_lines_json )
 {
@@ -477,6 +479,8 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
   m_showSumPeakMarker( false ),
   m_backgroundSubtract( false ),
   m_allowDragRoiExtent( false ),
+  m_legendShowsTitles( false ),
+  m_compactLegend( false ),
   m_xMin( 0.0 ), m_xMax( 0.0 )
 {
 }
@@ -649,6 +653,8 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
     
     if (options.m_legendEnabled) ostr << graph << ".setShowLegend(true);" << endline; // Set up display for legend
     if (options.m_compactXAxis) ostr << graph << ".setCompactXAxis(true);" << endline; // Set up compact axis
+    if (options.m_legendShowsTitles) ostr << graph << ".setLegendShowsTitles(true);" << endline;
+    if (options.m_compactLegend) ostr << graph << ".setCompactLegend(true);" << endline;
     
     if (options.m_showPeakUserLabels) ostr << graph << ".setShowUserLabels(true);" << endline; // Set up user labels for peaks
     if (options.m_showPeakEnergyLabels) ostr << graph << ".setShowPeakLabels(true);" << endline; // Set up energy labels for peaks
@@ -898,6 +904,18 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
       ostr << q << escape_text( meas.title() ) << q << ",";
     else
       ostr << "null,";
+    
+    // Optional legend label and tooltip lines
+    if( !options.legend_title.empty() )
+      ostr << "\n\t\t\t" << q << "legendTitle" << q << ":" << q << escape_text( options.legend_title ) << q << ",";
+    
+    if( !options.legend_info.empty() )
+    {
+      ostr << "\n\t\t\t" << q << "legendInfo" << q << ":[";
+      for( size_t i = 0; i < options.legend_info.size(); ++i )
+        ostr << (i ? "," : "") << q << escape_text( options.legend_info[i] ) << q;
+      ostr << "],";
+    }//if( !options.legend_info.empty() )
     
     // foreground id
     ostr << "\n\t\t\t" << q << "id" << q << ":" << specID << ",";
