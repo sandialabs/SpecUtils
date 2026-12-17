@@ -4085,6 +4085,26 @@ public:
         }//for( loop over GrossCounts nodes )
         
         const bool has_min_max_total_neutron = ((min_neut && max_neut && total_neut) && !has_other);
+
+        // Only the total is kept as the neutron counts; keep the minimum and maximum (per the
+        //  instrument's internal interval, e.g. 1 s for identiFINDER 2) as remarks, as is done for
+        //  the dose rates below - a maximum near the total shows the counts came in one burst.
+        if( has_min_max_total_neutron && (spectrum_meas.size() == 1) && spectrum_meas[0] )
+        {
+          XML_FOREACH_CHILD( node, meas_node, "GrossCounts" )
+          {
+            const string ref = xml_value_str( XML_FIRST_IATTRIB(node, "radDetectorInformationReference") );
+            const rapidxml::xml_node<char> * const count_node = XML_FIRST_NODE( node, "CountData" );
+            if( count_node && (SpecUtils::iequals_ascii(ref, "minimumNeutrons")
+                               || SpecUtils::iequals_ascii(ref, "maximumNeutrons")) )
+            {
+              string value = xml_value_str( count_node );
+              SpecUtils::trim( value );
+              if( !value.empty() )
+                spectrum_meas[0]->remarks_.push_back( ref + ": " + value + " counts" );
+            }
+          }//for( loop over GrossCounts nodes )
+        }//if( has_min_max_total_neutron )
         
         XML_FOREACH_CHILD( gross_counts_node, meas_node, "GrossCounts" )
         {
@@ -6176,10 +6196,21 @@ namespace SpecUtils
           {
             if( !neut || !neut->contained_neutron_ || (neut->gamma_counts_ && neut->gamma_counts_->size()) )
               continue;
-            
+
+            // Of the gamma spectra this neutron data could go with, use the one closest in real time
+            //  (e.g., RadSeeker files have both an "Item" and a "Stabilization" spectrum for the
+            //  same detector and sample, and the stabilization one may be closer to the neutron's time).
+            std::shared_ptr<Measurement> best_gam;
+            float best_rt_diff = std::numeric_limits<float>::max();
+
             for( const auto &gam : measurements_this_node )
             {
               if( !gam || gam == neut || gam->contained_neutron_ )
+                continue;
+
+              // Dont put item neutrons on a stabilization/intrinsic spectrum, or vice versa.
+              if( (neut->source_type_ == SourceType::IntrinsicActivity)
+                  != (gam->source_type_ == SourceType::IntrinsicActivity) )
                 continue;
               
               string gamdetname = gam->detector_name_;
@@ -6205,20 +6236,34 @@ namespace SpecUtils
               
               //A couple basic checks
               
-              //Note the real time for RadSeekers can easily be 0.45 seconds off
-              if( neut->real_time_ > 0.0f && fabs(neut->real_time_ - gam->real_time_) > 1.0 )
+              //Note the real time for RadSeekers can easily be 0.45 seconds off, and Raytheon portals
+              //  ~4.5 s for a 584 s background, so allow 1 s, or 5% of the measurement.  The 1 s
+              //  floor is not raised, as it alone admits short records (e.g., 0.1 s vs 1 s).
+              const float rt_diff = fabs( neut->real_time_ - gam->real_time_ );
+              const float rt_tol = std::max( 1.0f, 0.05f*std::max( fabs(neut->real_time_), fabs(gam->real_time_) ) );
+              if( (neut->real_time_ > 0.0f) && (rt_diff > rt_tol) )
                 continue;
-              
+
               //if( neut->live_time_ > 0.0f && fabs(neut->live_time_ - gam->live_time_) > 0.0001 )
               //continue;
-              
+
               if( !is_special(neut->start_time_)
                  && !is_special(gam->start_time_)
                  && (neut->start_time_ != gam->start_time_) )
               {
                 continue;
               }
-              
+
+              if( !best_gam || (rt_diff < best_rt_diff) )
+              {
+                best_gam = gam;
+                best_rt_diff = rt_diff;
+              }
+            }//for( const auto &gam : measurements_this_node )
+
+            if( best_gam )
+            {
+              const std::shared_ptr<Measurement> &gam = best_gam;
               combined_gam_neut_spec = true;
               gam->neutron_counts_     = neut->neutron_counts_;
               gam->contained_neutron_  = neut->contained_neutron_;
@@ -6227,16 +6272,15 @@ namespace SpecUtils
               
               //We should probably have a neutron real time field, but until then, lets hack it.
               const float max_rt = std::max( fabs(neut->real_time_), fabs(gam->real_time_) );
-              if( fabs(neut->real_time_ - gam->real_time_) > 0.01*max_rt )
+              if( best_rt_diff > 0.01f*max_rt )
               {
                 char buffer[128];
                 snprintf( buffer, sizeof(buffer), "Neutron Real Time: %.5f s", neut->real_time_ );
                 gam->remarks_.push_back( buffer );
               }//
-              
+
               neut.reset();
-              break;
-            }//for( const auto &gam : measurements_this_node )
+            }//if( best_gam )
           }//for( const auto &neut : measurements_this_node )
           
           if( combined_gam_neut_spec )
