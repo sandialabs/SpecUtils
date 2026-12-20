@@ -994,6 +994,7 @@ SpectrumChartD3.prototype.setLocalizations = function( input, isInitialDef ) {
     legendExpand: "Show legend details",
     candidates: "Candidates:",
     useArrowsToSelect: "(use ↑ and ↓ to select)",
+    refLineAmpUnknown: "rel. amp. not known",
   };
 
   const notDefined = ( (typeof self.options.txt !== 'object') || (self.options.txt === null) || Array.isArray(self.options.txt) || (self.options.txt instanceof Function) );
@@ -3609,10 +3610,11 @@ SpectrumChartD3.prototype.drawRefGammaLines = function() {
   const domain = self.xScale.domain();
   const visibleLines = function( group ){
     const lines = group.lines.slice( self._bisecE.left( group.lines, domain[0] ), self._bisecE.right( group.lines, domain[1] ) );
-    // Include the no-summing height d.hu, so the shaded summing-out segment fits on the chart
-    group.maxVisibleAmp = d3.max(lines, function(d){return Math.max(d.h, d.hu||0);});  // same object as lines[i].parent
+    // Include the no-summing height d.hu, so the shaded summing-out segment fits on the chart.
+    //  A line of unknown amplitude (d.unk) has no say in the scale; it is drawn at a fixed height.
+    group.maxVisibleAmp = d3.max(lines, function(d){return d.unk ? 0 : Math.max(d.h, d.hu||0);});  // same object as lines[i].parent
     const threshold = disp_thresh * group.maxVisibleAmp;
-    return lines.filter(function(d) { return (Math.max(d.h, d.hu||0) >= threshold) || d.major; });
+    return lines.filter(function(d) { return d.unk || (Math.max(d.h, d.hu||0) >= threshold) || d.major; });
   };
 
   let reflines = [];
@@ -3634,7 +3636,8 @@ SpectrumChartD3.prototype.drawRefGammaLines = function() {
   // Dash pattern per particle type; gammas, and combined lines (e.g. "gamma, xray"), are solid
   const dashes = { xray: "3,3", beta: "1,1", alpha: "3,2,1", positron: "3,1", electronCapture: "6,6",
                    "cascade-sum": "6,6", "S.E.": "4,1", "D.E.": "4,1" };
-  const dashfunc = function(d){ return dashes[d.particle] || null; };
+  // A line whose amplitude is not known (d.unk) gets a dash-dot pattern of its own, and a "?" on top
+  const dashfunc = function(d){ return d.unk ? "7,3,2,3" : (dashes[d.particle] || null); };
 
   const h = self.size.height;
   const m = Math.min(h,self.options.refLineTopPad); // margin at the top of the chart
@@ -3650,7 +3653,7 @@ SpectrumChartD3.prototype.drawRefGammaLines = function() {
   gy.exit().remove();
 
   // Line heights scale linearly with branching ratio (a log mapping was tried, but looked poor)
-  const y2Lin = function(d){ return Math.min(h - (h-m)*d.h/d.parent.maxVisibleAmp,h-2); };
+  const y2Lin = function(d){ return self._refLineTopY(d); };
   // The no-summing (uncorrected) top, when cascade summing changed the height.
   const y2Hu = function(d){ return Math.min(h - (h-m)*d.hu/d.parent.maxVisibleAmp,h-2); };
   // Cascade summing (d.hu = height WITHOUT summing).  Summing-out (d.hu > d.h): solid line to d.h, plus
@@ -3682,6 +3685,20 @@ SpectrumChartD3.prototype.drawRefGammaLines = function() {
   appendSumSegment( "sumout-lost", isLoss, "opacity", 0.35 );
   appendSumSegment( "sumin-gain", isGain, "stroke-dasharray", "3,2" );
 
+  // A "?" on top of lines whose amplitude is not known (appended after the line itself, which the
+  //  mouse-over code expects to be the first child)
+  gy.select("text.unk-amp").remove();
+  gy.filter( function(d){ return d.unk; } )
+    .append("text")
+    .attr("class", "unk-amp")
+    .attr("text-anchor", "middle")
+    .attr("stroke", "none")
+    .attr("fill", stroke )
+    .style("font-size", "11px")
+    .style("pointer-events", "none")
+    .attr("y", function(d){ return y2Lin(d) - 3; } )
+    .text("?");
+
   // Dotted extensions above major lines (refLineVerbosity >= 2)
   gy.select("line.major-extension").remove();
   if( self.options.refLineVerbosity >= 2 ) {
@@ -3691,6 +3708,16 @@ SpectrumChartD3.prototype.drawRefGammaLines = function() {
         .style("opacity", 0.5);
   }
 }
+
+/* The y pixel of the top of a reference line.  Heights are relative to the tallest line of the
+   source that is in view, except for a line of unknown amplitude (d.unk), whose d.h is the fixed
+   fraction of the full height to draw it at. */
+SpectrumChartD3.prototype._refLineTopY = function( d ){
+  const h = this.size.height;
+  const m = Math.min(h, this.options.refLineTopPad); // margin at the top of the chart
+  const frac = d.unk ? d.h : (d.h / d.parent.maxVisibleAmp);
+  return Math.min(h - (h-m)*frac, h-2);
+};
 
 /* Appends the dotted vertical extension line drawn above a reference line; shared by the
    always-on major-line extensions and the hover-only temp extension. */
@@ -4059,7 +4086,7 @@ SpectrumChartD3.prototype.updateRefLineDisplay = function( linedata, refLineSour
   const textdescrip = (linedata.src_label ? (linedata.src_label + ', ') : (nearestLineParent ? (nearestLineParent + ', ') : "") )
                     +  e + ' keV'
                     + (linedata.particle ? ' ' + linedata.particle : "")
-                    + ', rel. amp. ' + sf;
+                    + ', ' + (linedata.unk ? self.options.txt.refLineAmpUnknown : ('rel. amp. ' + sf));
   
   let txt = "";
   if( (typeof linedata.desc_ind === "number") && (linedata.desc_ind >= 0) && (linedata.desc_ind < refLineSource.desc_strs.length) )
@@ -4095,10 +4122,31 @@ SpectrumChartD3.prototype.updateRefLineDisplay = function( linedata, refLineSour
   
   svgtxt.selectAll("tspan").remove();
 
+  // Long descriptions (ex., the remark of a reaction line) are wrapped, so they stay on the chart
+  const maxLineChars = Math.max( 40, Math.floor( 0.6 * (self.size ? self.size.width : 600) / 6 ) );
+  const wrapText = function( str ){
+    const parts = [];
+    let part = "";
+    str.split(/\s+/).forEach( function(word){
+      if( part && ((part.length + 1 + word.length) > maxLineChars) ){
+        parts.push( part );
+        part = word;
+      }else{
+        part = part ? (part + " " + word) : word;
+      }
+    } );
+    if( part )
+      parts.push( part );
+    return parts;
+  };
+
   if( self.options.showRefLineInfoForMouseOver ){
     [textdescrip, txt, sumTxt, attTxt].forEach( function(line){
-      if( line )
-        svgtxt.append('svg:tspan').attr('x', 0).attr('dy', "1em").text( line );
+      if( !line )
+        return;
+      wrapText( line ).forEach( function(part){
+        svgtxt.append('svg:tspan').attr('x', 0).attr('dy', "1em").text( part );
+      } );
     } );
   }
 }//SpectrumChartD3.prototype.updateRefLineDisplay
@@ -4123,14 +4171,10 @@ SpectrumChartD3.prototype.applyLineStyling = function( lineElement, linedata, is
     
     if( isHovered && !hasMajorExtension ) {
       // Temporary hover extension, positioned like the major-extension
-      const h = self.size.height;
-      const m = Math.min(h, self.options.refLineTopPad);
-      const y2Lin = function(d){ return Math.min(h - (h-m)*d.h/d.parent.maxVisibleAmp, h-2); };
-
       lineSelection.selectAll("line.temp-extension").remove();
       self._appendRefLineExtension( lineSelection, "temp-extension",
                                     (linedata.color ? linedata.color : linedata.parent.color),
-                                    self.options.refLineWidthHover, y2Lin(linedata) );
+                                    self.options.refLineWidthHover, self._refLineTopY(linedata) );
     } else if( !isHovered ) {
       lineSelection.selectAll("line.temp-extension").remove();
     }
