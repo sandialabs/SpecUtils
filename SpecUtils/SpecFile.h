@@ -2059,10 +2059,13 @@ public:
    will be called again, with the given flags (marked measurements keep their sample numbers, even
    with ReorderSamplesByTime).
    
+   The work done is limited, since the number of combinations of detectors to check can grow
+   exponentially; if the limit is reached (which should only happen for files crafted to do so), a
+   parse warning is added, and some sums may be left unmarked.
+   
    \param num_physical_dets Optional number of physical detectors, for each detector name; if given
           for a sum and each of its parts, they must add up.
-   
-eturns If any detectors were marked as derived.
+   \returns If any detectors were marked as derived.
    */
   bool mark_summed_detectors_as_derived( const unsigned int cleanup_flags = StandardCleanup,
                                          const std::map<std::string,double> &num_physical_dets = {} );

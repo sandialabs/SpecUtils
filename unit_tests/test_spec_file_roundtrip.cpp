@@ -35,6 +35,7 @@
 #include <cmath>
 #include <chrono>
 #include <memory>
+#include <random>
 #include <functional>
 #include <iostream>
 
@@ -1595,6 +1596,105 @@ TEST_CASE( "N42 detectors that are sums of other detectors are marked derived" )
     }
   }
 }//TEST_CASE( "N42 detectors that are sums of other detectors are marked derived" )
+
+
+TEST_CASE( "Looking for summed detectors takes a limited time" )
+{
+  // The number of combinations of detectors to check grows exponentially, so N42 files with many
+  //  similar detectors used to take about 50 ms per detector (in optimized builds) to load.
+  const size_t nchannel = 16;
+  
+  const auto write_and_load = []( const vector<vector<float>> &counts, SpecFile &loaded ) {
+    SpecFile spec;
+    for( size_t det = 0; det < counts.size(); ++det )
+    {
+      auto m = make_shared<Measurement>();
+      m->set_detector_name( "D" + std::to_string(det + 1) );
+      m->set_sample_number( 1 );
+      m->set_gamma_counts( make_shared<vector<float>>( counts[det] ), 10.0f, 10.5f );
+      spec.add_measurement( m, false );
+    }
+    spec.cleanup_after_load();
+    
+    stringstream strm;
+    REQUIRE( spec.write_2012_N42( strm ) );
+    REQUIRE( loaded.load_from_N42( strm ) );
+    REQUIRE( loaded.num_measurements() == counts.size() );
+  };//write_and_load
+  
+  const auto num_sums = []( const SpecFile &spec ) -> size_t {
+    size_t nsum = 0;
+    for( const shared_ptr<const Measurement> &m : spec.measurements() )
+      nsum += (m->derived_data_properties() != 0);
+    return nsum;
+  };//num_sums
+  
+  // No two of these can add up to another one; this should be fast, and not reach the limit on work.
+  {
+    vector<vector<float>> counts;
+    for( size_t det = 0; det < 300; ++det )
+      counts.push_back( vector<float>( nchannel, 1000.0f + det ) );
+    
+    SpecFile loaded;
+    write_and_load( counts, loaded );
+    CHECK( num_sums( loaded ) == 0 );
+    CHECK( loaded.parse_warnings().empty() );
+  }
+  
+  std::mt19937 rng( 1 );
+  vector<vector<float>> small_dets( 20, vector<float>(nchannel) );
+  for( vector<float> &counts : small_dets )
+  {
+    for( float &count : counts )
+      count = static_cast<float>( 1000 + (rng() % 1000) );
+  }
+  
+  // A sum of many detectors is still found when there are other detectors with similar counts
+  {
+    vector<vector<float>> counts = small_dets;
+    vector<float> sum( nchannel, 0.0f );
+    for( size_t det = 0; det < small_dets.size(); det += 2 )
+    {
+      for( size_t i = 0; i < nchannel; ++i )
+        sum[i] += small_dets[det][i];
+    }
+    counts.push_back( sum );
+    
+    SpecFile loaded;
+    write_and_load( counts, loaded );
+    CHECK( num_sums( loaded ) == 1 );
+    CHECK( loaded.parse_warnings().empty() );
+    const shared_ptr<const Measurement> m = loaded.measurement( 1, string("D21") );
+    REQUIRE( m );
+    REQUIRE( m->remarks().size() == 1 );
+    CHECK( m->remarks()[0] == "Sum of D1 + D3 + D5 + D7 + D9 + D11 + D13 + D15 + D17 + D19"
+                              " (determined from channel counts)." );
+  }
+  
+  // Detectors with about half the counts of 20 others combined need checking against a large part of
+  //  the million combinations each; we should give up, and say so (but only once).
+  {
+    vector<vector<float>> counts = small_dets;
+    for( size_t det = 0; det < 200; ++det )
+    {
+      vector<float> large( nchannel );
+      for( float &count : large )
+        count = static_cast<float>( 15000 + (rng() % 2000) );
+      counts.push_back( large );
+    }
+    
+    SpecFile loaded, reread;
+    write_and_load( counts, loaded );
+    CHECK( num_sums( loaded ) == 0 );
+    REQUIRE( loaded.parse_warnings().size() == 1 );
+    CHECK( loaded.parse_warnings()[0].find( "too many similar detectors" ) != string::npos );
+    
+    stringstream strm;
+    REQUIRE( loaded.write_2012_N42( strm ) );
+    REQUIRE( reread.load_from_N42( strm ) );
+    CHECK( reread.parse_warnings().size() == 1 );
+  }
+}//TEST_CASE( "Looking for summed detectors takes a limited time" )
 
 
 TEST_CASE( "Keeping an energy calibration variant updates summed detector remarks" )

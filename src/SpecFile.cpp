@@ -5338,6 +5338,7 @@ bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flag
     double total = 0.0;
   };
   
+  uint64_t num_channels = 0;
   std::map<std::string,DetInfo> det_infos;
   for( const std::shared_ptr<Measurement> &m : measurements_ )
   {
@@ -5349,6 +5350,7 @@ bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flag
     info.name = m->detector_name_;
     info.samples[m->sample_number_] = m;
     info.total += m->gamma_count_sum_;
+    num_channels += m->gamma_counts_->size();
   }//for( const std::shared_ptr<Measurement> &m : measurements_ )
   
   if( det_infos.size() < 3 )
@@ -5371,6 +5373,13 @@ bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flag
   // To avoid coincidental matches, we'll require some minimum number of counts in a sum
   const double min_sum_counts = 100.0;
   
+  // Finding which detectors add up to another one can take a time exponential in the number of
+  //  detectors, so a (crafted) file could keep us here for minutes; we'll limit the work, counted as
+  //  the approximate number of channels compared plus detector totals added, to well above what the
+  //  files of actual detection systems need, but still taking less than about a second.
+  const uint64_t max_work = (uint64_t(1) << 27) + 100*num_channels;
+  uint64_t work = 0;
+  
   bool marked_any = false;
   std::vector<const DetInfo *> parts;
   for( const DetInfo *info : order )
@@ -5378,12 +5387,25 @@ bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flag
     if( info->total <= 0.0 )
       continue;
     
+    if( !(info->total >= min_sum_counts) )
+    {
+      parts.push_back( info );
+      continue;
+    }
+    
     // Only detectors with data in exactly the same samples, the same energy calibration, and no
     //  channel exceeding this detectors, can be parts of it; this usually leaves only a few.
+    //  If there are too many, we'll use the ones with the most counts, as they are the most likely
+    //  to be needed to make up this detectors counts; so we'll go in order of decreasing counts.
+    const size_t max_candidates = 20;
     std::vector<const DetInfo *> candidates;
-    for( const DetInfo *part : parts )
+    for( auto part_iter = parts.rbegin();
+        (part_iter != parts.rend()) && (candidates.size() < max_candidates) && (work <= max_work);
+        ++part_iter )
     {
+      const DetInfo * const part = *part_iter;
       bool fits = (part->samples.size() == info->samples.size());
+      work += 1;
       for( auto iter = begin(info->samples); fits && (iter != end(info->samples)); ++iter )
       {
         const auto part_pos = part->samples.find( iter->first );
@@ -5398,6 +5420,7 @@ bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flag
         
         const std::vector<float> &sum_counts = *iter->second->gamma_counts_;
         const std::vector<float> &part_counts = *part_pos->second->gamma_counts_;
+        work += sum_counts.size();
         fits = (fits && (sum_counts.size() == part_counts.size()));
         for( size_t channel = 0; fits && (channel < sum_counts.size()); ++channel )
           fits = (part_counts[channel] <= sum_counts[channel]);
@@ -5405,62 +5428,107 @@ bool SpecFile::mark_summed_detectors_as_derived( const unsigned int cleanup_flag
       
       if( fits )
         candidates.push_back( part );
-    }//for( const DetInfo *part : parts )
+    }//for( loop over parts, from most to least counts )
     
-    // Candidates are in order of increasing counts; if there are too many, we'll keep the largest
-    //  ones, as they are the most likely to be needed to make up this detectors counts.
-    const size_t max_candidates = 20;
-    if( candidates.size() > max_candidates )
-      candidates.erase( begin(candidates), end(candidates) - max_candidates );
+    std::reverse( begin(candidates), end(candidates) );  // Back to order of increasing counts
     const size_t ncandidates = candidates.size();
     
+    // The total counts of all candidates before the given index.
+    std::vector<double> prev_totals( ncandidates + 1, 0.0 );
+    for( size_t i = 0; i < ncandidates; ++i )
+      prev_totals[i+1] = prev_totals[i] + candidates[i]->total;
+    
+    // Each bit of `subset` says if the respective candidate is part of the sum.
     uint32_t found_subset = 0;
-    if( info->total >= min_sum_counts )
+    const uint32_t end_subset = (uint32_t(1) << ncandidates);
+    const double this_num_dets = num_dets( info );
+    const double margin = 1.0 + 1.0E-12*info->total;  // Looser than the check on the sum, below
+    
+    for( uint32_t subset = 1; !found_subset && (subset < end_subset) && (work <= max_work); )
     {
-      const double this_num_dets = num_dets( info );
-      
-      for( uint32_t subset = 1; !found_subset && (subset < (uint32_t(1) << ncandidates)); ++subset )
+      double sum = 0.0;
+      size_t lowest = ncandidates;  // The lowest bit set
+      for( size_t i = ncandidates; i-- > 0; )
       {
-        if( !(subset & (subset - 1)) )  // Need at least two parts
-          continue;
-        
-        double sum = 0.0, sum_num_dets = 0.0;
-        for( size_t i = 0; i < ncandidates; ++i )
+        if( subset & (uint32_t(1) << i) )
         {
-          if( subset & (uint32_t(1) << i) )
-          {
-            sum += candidates[i]->total;
-            sum_num_dets += num_dets( candidates[i] );
-          }
+          sum += candidates[i]->total;
+          lowest = i;
         }
+      }
+      work += ncandidates;
+      
+      // The next `(1 << lowest) - 1` subsets are this one, plus some of the candidates before
+      //  `lowest`; if we already have too many counts, or all those candidates arent enough to reach
+      //  this detectors counts, we can skip all of them.
+      if( (sum > (info->total + margin))
+         || ((sum + prev_totals[lowest]) < (info->total - margin)) )
+      {
+        subset += (uint32_t(1) << lowest);
+        continue;
+      }
+      
+      const uint32_t this_subset = subset;
+      subset += 1;
+      
+      if( !(this_subset & (this_subset - 1))  // Need at least two parts
+         || (sum < (info->total - margin)) )
+        continue;
+      
+      std::vector<const DetInfo *> subset_parts;
+      for( size_t i = lowest; i < ncandidates; ++i )
+      {
+        if( this_subset & (uint32_t(1) << i) )
+          subset_parts.push_back( candidates[i] );
+      }
+      
+      sum = 0.0;
+      double sum_num_dets = 0.0;
+      for( const DetInfo *part : subset_parts )
+      {
+        sum += part->total;
+        sum_num_dets += num_dets( part );
+      }
+      
+      if( fabs(sum - info->total) > 0.5 )
+        continue;
+      
+      // If the number of physical detectors is given, they must add up as well.
+      if( (this_num_dets > 0.0) && (fabs(sum_num_dets - this_num_dets) > 0.5) )
+        continue;
+      
+      bool all_match = true;
+      for( auto iter = begin(info->samples); all_match && (iter != end(info->samples)); ++iter )
+      {
+        const std::vector<float> &sum_counts = *iter->second->gamma_counts_;
         
-        if( fabs(sum - info->total) > 0.5 )
-          continue;
+        std::vector<const std::vector<float> *> part_counts;
+        for( const DetInfo *part : subset_parts )
+          part_counts.push_back( part->samples.at(iter->first)->gamma_counts_.get() );
         
-        // If the number of physical detectors is given, they must add up as well.
-        if( (this_num_dets > 0.0) && (fabs(sum_num_dets - this_num_dets) > 0.5) )
-          continue;
+        work += part_counts.size() * sum_counts.size();
         
-        bool all_match = true;
-        for( auto iter = begin(info->samples); all_match && (iter != end(info->samples)); ++iter )
+        for( size_t channel = 0; all_match && (channel < sum_counts.size()); ++channel )
         {
-          const std::vector<float> &sum_counts = *iter->second->gamma_counts_;
-          for( size_t channel = 0; all_match && (channel < sum_counts.size()); ++channel )
-          {
-            float channel_sum = 0.0f;
-            for( size_t i = 0; i < ncandidates; ++i )
-            {
-              if( subset & (uint32_t(1) << i) )
-                channel_sum += (*candidates[i]->samples.at(iter->first)->gamma_counts_)[channel];
-            }
-            all_match = (channel_sum == sum_counts[channel]);
-          }//for( loop over channels )
-        }//for( loop over samples )
-        
-        if( all_match )
-          found_subset = subset;
-      }//for( loop over subsets )
-    }//if( info->total >= min_sum_counts )
+          float channel_sum = 0.0f;
+          for( const std::vector<float> *counts : part_counts )
+            channel_sum += (*counts)[channel];
+          all_match = (channel_sum == sum_counts[channel]);
+        }//for( loop over channels )
+      }//for( loop over samples )
+      
+      if( all_match )
+        found_subset = this_subset;
+    }//for( loop over subsets )
+    
+    if( !found_subset && (work > max_work) )
+    {
+      const char * const warning = "There are too many similar detectors to fully check if any of"
+                                   " them are the sum of other detectors.";
+      if( std::find( begin(parse_warnings_), end(parse_warnings_), warning ) == end(parse_warnings_) )
+        parse_warnings_.push_back( warning );
+      break;
+    }//if( we hit the limit on work )
     
     if( !found_subset )
     {
