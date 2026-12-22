@@ -20,6 +20,7 @@
 #include "SpecUtils_config.h"
 
 #include <tuple>
+#include <limits>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -68,7 +69,10 @@ namespace
     int occupancyNumber;
     SpecUtils::time_point_t lastStartTime;
     std::string icd1FileName;
-    float entrySpeed, exitSpeed;
+    
+    //Speed fields are optional on the GX line; NaN is how LocationState::speed_ marks "not set"
+    float entrySpeed = std::numeric_limits<float>::quiet_NaN();
+    float exitSpeed = std::numeric_limits<float>::quiet_NaN();
   };//struct DailyFileEndRecord
   
   
@@ -325,7 +329,7 @@ namespace
       }
 
       const char *start = line.c_str() + pos1 + 1;
-      const size_t len = line.size() - pos1 - 2;
+      const size_t len = line.size() - pos1 - 1;
       const bool success
       = SpecUtils::split_to_floats( start, len, *info.spectrum );
       

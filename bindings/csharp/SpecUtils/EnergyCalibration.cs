@@ -228,6 +228,9 @@ public class CountedRefEnergyCalibration : IDisposable
     public static CountedRefEnergyCalibration FromEnergyCalibration(EnergyCalibration cal)
     {
         IntPtr refPtr = NativeMethods.SpecUtils_EnergyCal_make_counted_ref(cal.Handle);
+        if (refPtr == IntPtr.Zero)
+            throw new InvalidOperationException("The EnergyCalibration is not owned by the caller"
+                + " (e.g., a counted reference was already created from it).");
         cal.TransferOwnership();
         return new CountedRefEnergyCalibration(refPtr);
     }

@@ -349,7 +349,13 @@ bool SpecFile::load_from_binary_exploranium( std::istream &input )
                                           const vector<float> &coeffs,
                                           shared_ptr<Measurement> meas )
     {
-      auto energy_cal_pos = energy_cals.find({nchannel,coeffs});
+      // A NaN coefficient (from a corrupt file) compares equivalent to any value, which breaks the
+      //  maps ordering, so NaN coefficients are not looked up or cached; they are invalid anyway.
+      bool cacheable = true;
+      for( const float c : coeffs )
+        cacheable = (cacheable && !std::isnan(c));
+
+      auto energy_cal_pos = cacheable ? energy_cals.find({nchannel,coeffs}) : std::end(energy_cals);
       if( energy_cal_pos == std::end(energy_cals) )
       {
         auto energy_cal = make_shared<EnergyCalibration>();
@@ -364,6 +370,13 @@ bool SpecFile::load_from_binary_exploranium( std::istream &input )
             meas->parse_warnings_.push_back( "Provided energy calibration invalid: "
                                               + string(e.what()) );
         }
+
+        if( !cacheable )
+        {
+          meas->energy_calibration_ = energy_cal;
+          return;
+        }
+
         energy_cal_pos = energy_cals.insert( {{nchannel, coeffs}, energy_cal} ).first;
       }//if( we have to create the energy calibration )
         
@@ -848,11 +861,9 @@ bool SpecFile::write_binary_exploranium_gr130v0( std::ostream &output ) const
       const size_t noutchannel = 256;
       const size_t ninputchannel = meas.gamma_counts_->size();
       
-      if( (ninputchannel > noutchannel) && ((ninputchannel % noutchannel)!=0) )
-      {
-        const size_t ncombine = ninputchannel / noutchannel;
-        meas.combine_gamma_channels( ncombine );
-      }else if( ninputchannel > noutchannel )
+      // Rebin to noutchannel channels; combining channels would leave more than noutchannel
+      //  channels when ninputchannel isnt a multiple of it, and the extra channels would be lost.
+      if( ninputchannel > noutchannel )
       {
         const float min_e = meas.gamma_energy_min();
         const float delta_e = meas.gamma_energy_max() - min_e;
@@ -864,7 +875,8 @@ bool SpecFile::write_binary_exploranium_gr130v0( std::ostream &output ) const
           meas.rebin( newcal );
         }catch(...)
         {
-          
+          // There is no energy calibration to rebin with, so combine channels instead
+          meas.combine_gamma_channels( ninputchannel / noutchannel );
         }
       }//
       
@@ -1005,16 +1017,18 @@ bool SpecFile::write_binary_exploranium_gr135v2( std::ostream &output ) const
       const uint16_t noutchannel = 1024;
       const size_t ninputchannel = meas.gamma_counts_->size();
       
-      if( (ninputchannel > noutchannel) && ((ninputchannel % noutchannel)!=0) )
-      {
-        const size_t ncombine = meas.gamma_counts_->size() / noutchannel;
-        meas.combine_gamma_channels( ncombine );
-      }else if( ninputchannel > noutchannel )
+      // Rebin to noutchannel channels; combining channels would leave more than noutchannel
+      //  channels when ninputchannel isnt a multiple of it, and the extra channels would be lost.
+      if( ninputchannel > noutchannel )
       {
         const float min_e = meas.gamma_energy_min();
         const float max_e = meas.gamma_energy_max();
         const float delta_e = max_e - min_e;
-        if( max_e <= min_e )
+        if( (max_e <= min_e) && ((ninputchannel % noutchannel) != 0) )
+        {
+          // There is no energy calibration to rebin with, so combine channels instead
+          meas.combine_gamma_channels( ninputchannel / noutchannel );
+        }else if( max_e <= min_e )
         {
           meas.truncate_gamma_channels( 0, noutchannel, true );
         }else
@@ -1073,7 +1087,7 @@ bool SpecFile::write_binary_exploranium_gr135v2( std::ostream &output ) const
       
       memcpy( buffer.data() + 19, &noutchannel, sizeof(noutchannel) );
       
-      double rt_f = std::round( 1000 * std::max(meas.real_time_, 0.0f) );
+      double rt_f = std::round( 1000 * std::max(0.0f, meas.real_time_) ); //max(0,NaN) is 0
       rt_f = std::min( rt_f, static_cast<double>(std::numeric_limits<uint32_t>::max()) );
       
       const uint32_t real_time_thousanths = static_cast<uint32_t>( rt_f );

@@ -1,9 +1,10 @@
 package gov.sandia.specutils;
 
 /**
- * Input spectrum-file format to parse. Order MUST match the C enum
- * {@code SpecUtils_ParserType} in {@code bindings/c/SpecUtils_c.h} because
- * ordinal values cross the JNI boundary.
+ * Input spectrum-file format to parse. Each constant corresponds, by name, to
+ * an enumerator of the C enum {@code SpecUtils_ParserType} in
+ * {@code bindings/c/SpecUtils_c.h}; the values are looked up from the native
+ * library, so the order here does not need to match the C enum.
  *
  * <p>Note: {@code Uri} is only available when SpecUtils was built with
  * {@code SpecUtils_ENABLE_URI_SPECTRA=ON}. Using it against a library built

@@ -91,14 +91,15 @@ public class SpecUtilsCli {
             int showCount = Math.min(numMeas, 5);
             System.out.println("First " + showCount + " measurement(s):");
             for (int i = 0; i < showCount; i++) {
-                Measurement m = specFile.measurement(i);
-                if (m == null) continue;
-                int nChan = m.numberGammaChannels();
-                System.out.println(String.format(
-                    "  [%d] det=\"%s\" sample=%d  channels=%d  real=%.2fs  live=%.2fs  counts=%.0f",
-                    i, nullToEmpty(m.detectorName()), m.sampleNumber(), nChan,
-                    m.realTime(), m.liveTime(), m.gammaCountSum()
-                ));
+                try (Measurement m = specFile.measurement(i)) {
+                    if (m == null) continue;
+                    int nChan = m.numberGammaChannels();
+                    System.out.println(String.format(
+                        "  [%d] det=\"%s\" sample=%d  channels=%d  real=%.2fs  live=%.2fs  counts=%.0f",
+                        i, nullToEmpty(m.detectorName()), m.sampleNumber(), nChan,
+                        m.realTime(), m.liveTime(), m.gammaCountSum()
+                    ));
+                }
             }
             if (numMeas > showCount) {
                 System.out.println("  ... and " + (numMeas - showCount) + " more");

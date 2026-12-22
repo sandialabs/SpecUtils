@@ -25,14 +25,41 @@ extern "C"
 {
 #endif
 
+/* Ownership and lifetime rules for the C interface
+
+ - Pointers you own (and must eventually destroy, or hand off) are returned only by:
+   `SpecUtils_SpecFile_create`, `SpecUtils_SpecFile_clone`,
+   `SpecUtils_Measurement_create`, `SpecUtils_Measurement_clone`, `SpecUtils_SpecFile_sum_measurements`,
+   `SpecUtils_EnergyCal_create`, and the functions returning `SpecUtils_CountedRef_*` handles.
+ - A `SpecUtils_Measurement` you own is handed to a spectrum file with `SpecUtils_SpecFile_add_measurement`;
+   a `SpecUtils_EnergyCal` you own is handed to a counted reference with
+   `SpecUtils_EnergyCal_make_counted_ref`.  After a successful hand-off you no longer own the object, and must
+   not destroy it.
+ - Pointers returned as `const` (e.g., `SpecUtils_SpecFile_get_measurement_by_index`,
+   `SpecUtils_Measurement_energy_calibration`, `SpecUtils_Measurement_ptr_from_ref`) are borrowed: never
+   destroy them, and never cast away the `const` to modify them; modify a file's measurements through the
+   `SpecUtils_SpecFile_set_measurement_*` functions.
+ - The library tracks which `SpecUtils_Measurement` and `SpecUtils_EnergyCal` objects you own, so destroying,
+   adding, or making a counted reference of an object you do not own is detected: it is ignored (and an error
+   is printed to stderr) rather than causing a double-free.  This can not detect a pointer to an object that
+   has already been freed, however.
+ - C++ exceptions never propagate out of these functions; errors are reported by the documented return value
+   (and a message to stderr).
+ - Passing NULL to a `*_destroy` function is a no-op.
+ */
+
 typedef struct SpecUtils_SpecFile SpecUtils_SpecFile;
 typedef struct SpecUtils_Measurement SpecUtils_Measurement;
-  
+
 /** An opaque pointer to a SpecUtils::EnergyCalibration object. */
 typedef struct SpecUtils_EnergyCal SpecUtils_EnergyCal;
 
-/** A pointer to a `std::shared_ptr<SpecUtils::EnergyCalibration>` object.
- useful primarily if you are creating a spectrum file, and want multiple Measurements to
+/** A pointer to a `std::shared_ptr<const SpecUtils::EnergyCalibration>` object.
+
+ Measurements hold their energy calibration through a counted reference, which lets many measurements
+ share a single calibration object; use these handles to set or retrieve a measurement's calibration.
+ You may modify a calibration you created after making a counted reference of it (this changes it for every
+ measurement sharing it), but not its number of channels once a measurement is using it.
  */
 typedef struct SpecUtils_CountedRef_EnergyCal SpecUtils_CountedRef_EnergyCal;
 
@@ -48,22 +75,27 @@ typedef struct SpecUtils_CountedRef_Measurement SpecUtils_CountedRef_Measurement
 
   
 /** Allocate and initialize a new empty `SpecUtils::SpecFile` object, returning a pointer to it.
- 
+
  Note: You must call `SpecUtils_SpecFile_destroy(instance)` to de-allocate this object to avoid a memory leak.
+ Returns NULL only if memory allocation fails.
  */
 DLLEXPORT SpecUtils_SpecFile * CALLINGCONVENTION
-SpecUtils_SpecFile_create();
-  
+SpecUtils_SpecFile_create( void );
+
 /** Creates a copy of passed in `SpecUtils_SpecFile`.
- 
+
  Note: You must call `SpecUtils_SpecFile_destroy(instance)` to de-allocate this object to avoid a memory leak.
+ Returns NULL if `instance` is NULL, or on failure.
  */
 DLLEXPORT SpecUtils_SpecFile * CALLINGCONVENTION
 SpecUtils_SpecFile_clone( const SpecUtils_SpecFile * const instance );
-  
-/** De-allocates a `SpecUtils::SpecFile` object created using `SpecUtils_SpecFile_create()`.
+
+/** De-allocates a `SpecUtils::SpecFile` object created using `SpecUtils_SpecFile_create()` or
+ `SpecUtils_SpecFile_clone(...)`.  This also releases the file's measurements, so any borrowed
+ `SpecUtils_Measurement` pointers from it become invalid (counted references stay valid).
+ A NULL `instance` is a no-op.
  */
-DLLEXPORT void CALLINGCONVENTION 
+DLLEXPORT void CALLINGCONVENTION
 SpecUtils_SpecFile_destroy( SpecUtils_SpecFile *instance );
   
   
@@ -82,95 +114,113 @@ SpecUtils_SpecFile_set_equal( SpecUtils_SpecFile *lhs, const SpecUtils_SpecFile 
         Note, even on Windows, the path must be UTF-8, and not the local code-point being used.
  @returns `true` if the file was successfully parsed, and there was at least one record, or else, `instance`
         will be reset to the freshly initialized state and `false` returned.
- 
+        Returns `false` (leaving `instance` unchanged) if `instance` or `filename` is NULL.
+
  This function is equivalent to calling:
-  `SpecFile_load_file_from_format(instance,filename,SpecUtils_Input_Auto)`
- 
+  `SpecFile_load_file_from_format(instance,filename,SpecUtils_Parser_Auto)`
+
  */
-DLLEXPORT bool CALLINGCONVENTION 
+DLLEXPORT bool CALLINGCONVENTION
 SpecFile_load_file( SpecUtils_SpecFile *instance,
                      const char * const filename );
 
-  
+
 /** A C enum corresponding to the C++ enum class `SpecUtils::ParserType`, to allow parsing a file, from a
  specified spectrum file type.
+
+ The values are fixed, and do not depend on the options SpecUtils was built with (the C++ enum's values do;
+ the library translates between them).  Formats not compiled into the library (e.g., `SpecUtils_Parser_Uri`
+ if SpecUtils was built without `SpecUtils_ENABLE_URI_SPECTRA`) fail to load.
  */
 enum SpecUtils_ParserType
 {
-  SpecUtils_Parser_N42_2006, SpecUtils_Parser_N42_2012, SpecUtils_Parser_Spc,
-  SpecUtils_Parser_Exploranium, SpecUtils_Parser_Pcf, SpecUtils_Parser_Chn, 
-  SpecUtils_Parser_SpeIaea, SpecUtils_Parser_TxtOrCsv, SpecUtils_Parser_Cnf,
-  SpecUtils_Parser_TracsMps, SpecUtils_Parser_Aram, SpecUtils_Parser_SPMDailyFile,
-  SpecUtils_Parser_AmptekMca, SpecUtils_Parser_MicroRaider, SpecUtils_Parser_RadiaCode,
-  SpecUtils_Parser_SpectraLine,
-  SpecUtils_Parser_OrtecListMode, SpecUtils_Parser_Tka,
-  SpecUtils_Parser_MultiAct, SpecUtils_Parser_Phd, SpecUtils_Parser_Lzs,
-  SpecUtils_Parser_ScanDataXml, SpecUtils_Parser_Json, SpecUtils_Parser_CaenHexagonGXml,
-  SpecUtils_Parser_AspectSpc, SpecUtils_Parser_Asc,
-  #if( SpecUtils_ENABLE_URI_SPECTRA )
-  SpecUtils_Parser_Uri,
-  #endif
-  SpecUtils_Parser_Mpa,
-  SpecUtils_Parser_Auto
+  SpecUtils_Parser_N42_2006 = 0,
+  SpecUtils_Parser_N42_2012 = 1,
+  SpecUtils_Parser_Spc = 2,
+  SpecUtils_Parser_Exploranium = 3,
+  SpecUtils_Parser_Pcf = 4,
+  SpecUtils_Parser_Chn = 5,
+  SpecUtils_Parser_SpeIaea = 6,
+  SpecUtils_Parser_TxtOrCsv = 7,
+  SpecUtils_Parser_Cnf = 8,
+  SpecUtils_Parser_TracsMps = 9,
+  SpecUtils_Parser_Aram = 10,
+  SpecUtils_Parser_SPMDailyFile = 11,
+  SpecUtils_Parser_AmptekMca = 12,
+  SpecUtils_Parser_MicroRaider = 13,
+  SpecUtils_Parser_RadiaCode = 14,
+  SpecUtils_Parser_SpectraLine = 15,
+  SpecUtils_Parser_OrtecListMode = 16,
+  SpecUtils_Parser_Tka = 17,
+  SpecUtils_Parser_MultiAct = 18,
+  SpecUtils_Parser_Phd = 19,
+  SpecUtils_Parser_Lzs = 20,
+  SpecUtils_Parser_ScanDataXml = 21,
+  SpecUtils_Parser_Json = 22,
+  SpecUtils_Parser_CaenHexagonGXml = 23,
+  SpecUtils_Parser_AspectSpc = 24,
+  SpecUtils_Parser_Asc = 25,
+  SpecUtils_Parser_Uri = 26,  /* Only if built with SpecUtils_ENABLE_URI_SPECTRA */
+  SpecUtils_Parser_Mpa = 27,
+  SpecUtils_Parser_Auto = 28
 };//enum SpecUtils_ParserType
-  
+
 /** Loads spectrum file from only the spectrum file format specified.  i.e., if input file is any-other format
  than it wont load.
- 
+
  Specifying the input format should not normally be necessary to do, but may be used if `SpecFile_load_file(...)`
  is somehow not properly detecting the input format (which should not happen), or the filename doesnt hint at the
  file type, and you dont want to waste the CPU time figuring it out from the file contents.
+
+ Returns `false` if `instance` or `filename` is NULL, or `type` is not a valid, compiled-in, format.
  */
-DLLEXPORT bool CALLINGCONVENTION 
+DLLEXPORT bool CALLINGCONVENTION
 SpecFile_load_file_from_format( SpecUtils_SpecFile * const instance,
                                 const char * const filename,
                                const enum SpecUtils_ParserType type );
-  
-  
+
+
 /** A C enum corresponding to the C++ enum class `SpecUtils::SaveSpectrumAsType`.
+
+ The values are fixed, and do not depend on the options SpecUtils was built with (the C++ enum's values do;
+ the library translates between them).  Writing a format not compiled into the library fails.
  */
 enum SpecUtils_SaveSpectrumAsType
 {
-  SpecUtils_SaveAsTxt,
-  SpecUtils_SaveAsCsv,
-  SpecUtils_SaveAsPcf,
-  SpecUtils_SaveAsN42_2006,
-  SpecUtils_SaveAsN42_2012,
-  SpecUtils_SaveAsChn,
-  SpecUtils_SaveAsSpcBinaryInt,
-  SpecUtils_SaveAsSpcBinaryFloat,
-  SpecUtils_SaveAsSpcAscii,
-  SpecUtils_SaveAsExploraniumGr130v0,
-  SpecUtils_SaveAsExploraniumGr135v2,
-  SpecUtils_SaveAsSpeIaea,
-  SpecUtils_SaveAsCnf,
-  SpecUtils_SaveAsTka,
-  SpecUtils_SaveAsAsc,
-    
-  #if( SpecUtils_ENABLE_D3_CHART )
-  SpecUtils_SaveAsHtmlD3,
-  #endif
-    
-  #if( SpecUtils_INJA_TEMPLATES )
-  SpecUtils_SaveAsTemplate,
-  #endif
-    
-  #if( SpecUtils_ENABLE_URI_SPECTRA )
-  SpecUtils_SaveAsUri,
-  #endif
-
-  SpecUtils_SaveAsNumTypes
+  SpecUtils_SaveAsTxt = 0,
+  SpecUtils_SaveAsCsv = 1,
+  SpecUtils_SaveAsPcf = 2,
+  SpecUtils_SaveAsN42_2006 = 3,
+  SpecUtils_SaveAsN42_2012 = 4,
+  SpecUtils_SaveAsChn = 5,
+  SpecUtils_SaveAsSpcBinaryInt = 6,
+  SpecUtils_SaveAsSpcBinaryFloat = 7,
+  SpecUtils_SaveAsSpcAscii = 8,
+  SpecUtils_SaveAsExploraniumGr130v0 = 9,
+  SpecUtils_SaveAsExploraniumGr135v2 = 10,
+  SpecUtils_SaveAsSpeIaea = 11,
+  SpecUtils_SaveAsCnf = 12,
+  SpecUtils_SaveAsTka = 13,
+  SpecUtils_SaveAsAsc = 14,
+  SpecUtils_SaveAsHtmlD3 = 15,    /* Only if built with SpecUtils_ENABLE_D3_CHART */
+  SpecUtils_SaveAsTemplate = 16,  /* Only if built with SpecUtils_INJA_TEMPLATES (needs a template, so
+                                     can not be written using `SpecUtils_write_to_file`) */
+  SpecUtils_SaveAsUri = 17,       /* Only if built with SpecUtils_ENABLE_URI_SPECTRA */
+  SpecUtils_SaveAsNumTypes = 18   /* Not a valid format */
 };//enum SpecUtils_SaveSpectrumAsType
-  
+
 /** Writes the contents of the provided `SpecUtils_SpecFile` to a spectrum file.
- 
+
+ An existing file is never overwritten: if `filename` already exists (as a file or directory), `false` is
+ returned and the existing file is left untouched - so do NOT delete it.
+
  @param instance The `SpecUtils_SpecFile` to write to file.
  @param filename The UTF-8 encoded file path to write to.
         Note, even on Windows, the path must be UTF-8, and not the local code-point being used.
  @param type The spectrum file format to write to
- @returns if writing was successful or not.  If not successful, if the output file exists, or its contents
-        are undefined, so on failure you should check if the file specified by `filename` exists,
-        and delete it.
+ @returns if writing was successful or not.  If `filename` did not exist before this call, and writing
+          failed part way through, a partially written (invalid) file may be left at `filename`, which you
+          may want to delete.
  */
 DLLEXPORT bool CALLINGCONVENTION 
 SpecUtils_write_to_file( SpecUtils_SpecFile *instance,
@@ -192,16 +242,23 @@ SpecUtils_SpecFile_number_measurements( const SpecUtils_SpecFile * const instanc
   
 /** Return the maximum number of gamma channels of any `SpecUtils_Measurement` owned by the provided
  `SpecUtils_SpecFile` instance.
- 
- Note: individual measurements may have different numbers of channels.
+
+ Note: individual measurements may have different numbers of channels, but none has more than this
+ (so this value can be used to size a buffer to hold any measurements channel counts).
  */
-DLLEXPORT uint32_t CALLINGCONVENTION 
+DLLEXPORT uint32_t CALLINGCONVENTION
 SpecUtils_SpecFile_number_gamma_channels( const SpecUtils_SpecFile * const instance );
-  
+
 /** Returns pointer to the measurement at the specified index.
- 
+
+ The returned pointer is borrowed: it is owned by `instance`, and is only valid until `instance` is modified
+ (e.g., measurements added or removed, cleaned up, reset, or re-loaded) or destroyed; use
+ `SpecUtils_SpecFile_get_measurement_ref_by_index` if you need it to remain valid longer.
+ Do NOT call `SpecUtils_Measurement_destroy(...)` on it.
+
  @param instance The `SpecUtils_SpecFile` to access.
- @param index The index of the measurement to return, should be from 0 to `SpecUtils_SpecFile_num_gamma_channels(instance) -1`.
+ @param index The index of the measurement to return, should be from 0 to
+        `SpecUtils_SpecFile_number_measurements(instance) - 1`.
  @returns pointer to specified measurement - or NULL if index is to large.
  */
 DLLEXPORT const SpecUtils_Measurement* CALLINGCONVENTION
@@ -212,12 +269,15 @@ SpecUtils_SpecFile_get_measurement_by_index( const SpecUtils_SpecFile * const in
  
  The combination of sample number and detector name normally uniquely specifies a specific measurement.
  
+ The returned pointer is borrowed, with the same lifetime as for `SpecUtils_SpecFile_get_measurement_by_index`.
+
  @param instance The `SpecUtils_SpecFile` to access.
  @param sample_number The sample number
+ @param det_name The detector name.
  @returns The specified measurement.  Will be `NULL`if the specified sample number for the specified detector
           doesnt exist.
- 
- \sa
+
+ \sa SpecUtils_SpecFile_get_measurement_ref_by_sample_det
  */
 DLLEXPORT const SpecUtils_Measurement* CALLINGCONVENTION
 SpecUtils_SpecFile_get_measurement_by_sample_det( const SpecUtils_SpecFile * const instance,
@@ -257,7 +317,9 @@ SpecUtils_SpecFile_get_measurement_ref_by_sample_det( const SpecUtils_SpecFile *
 DLLEXPORT const SpecUtils_Measurement* CALLINGCONVENTION
 SpecUtils_Measurement_ptr_from_ref( const SpecUtils_CountedRef_Measurement * const instance );
 
-/** De-allocates a `SpecUtils_CountedRef_Measurement` (releasing one reference to the measurement). */
+/** De-allocates a `SpecUtils_CountedRef_Measurement` (releasing one reference to the measurement).
+ A NULL `instance` is a no-op.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_CountedRef_Measurement_destroy( const SpecUtils_CountedRef_Measurement *instance );
 
@@ -337,40 +399,47 @@ SpecUtils_SpecFile_number_samples( const SpecUtils_SpecFile * const instance );
 DLLEXPORT int CALLINGCONVENTION
 SpecUtils_SpecFile_sample_number( const SpecUtils_SpecFile * const instance, const uint32_t index );
 
-/** Adds a measurement to the specified spectrum file.
- 
+/** Adds a measurement to the specified spectrum file, transferring ownership of it to the file.
+
  @param instance The `SpecUtils_SpecFile` to add the measurement to.
- @param measurement The measurement to add.  The `SpecUtils_SpecFile` will take ownership
-        of this measurement.  The measurement must have been created by `SpecUtils_Measurement_create()`,
-        and then must NOT be de-allocated by `SpecUtils_Measurement_destroy()`.
+ @param measurement The measurement to add.  Must be a measurement you own; i.e., one created by
+        `SpecUtils_Measurement_create()`, `SpecUtils_Measurement_clone(...)`, or
+        `SpecUtils_SpecFile_sum_measurements(...)`, that has not been destroyed or added to a file yet.
+        A measurement obtained from a `SpecUtils_SpecFile` (or a counted reference) can not be added
+        (use `SpecUtils_Measurement_clone(...)` to make a copy you own, and add that).
  @param do_cleanup If specified true, then all the sums and detector names and sample numbers will be
         re-calculated, and any pointers to detector names, sample number index, etc will be invalidated.
         If false, then things wont be updated, but you MUST call `SpecUtils_SpecFile_cleanup(instance)`
         before accessing any measurements, detector names, sample numbers, etc.
         Using a value of `false` is computationally advantageous if adding many measurements.
- @returns If operation was successful.  Will be true, unless input pointers are `NULL`.
- 
+ @returns If the file took ownership of `measurement`.  If `true`, the file now owns it, so you must NOT
+          call `SpecUtils_Measurement_destroy(measurement)`, or modify it directly (use the
+          `SpecUtils_SpecFile_set_measurement_*` functions instead); it is valid for as long as the file holds it.
+          If `false` (NULL input, or `measurement` is not one you own), nothing is changed, and you still own
+          `measurement` (if you did before).
+
  After calling this function, any pointers to detector names, or sample numbers, etc will be invalidated.
  */
 DLLEXPORT bool CALLINGCONVENTION
 SpecUtils_SpecFile_add_measurement( SpecUtils_SpecFile * instance,
                 SpecUtils_Measurement *measurement,
                 const bool do_cleanup );
-  
+
 /** Removes a measurement from the spectrum file.
- 
- After removing the measurement, you own the `SpecUtils_Measurement`, so you must call
- `SpecUtils_Measurement_destroy(measurement)` afterwards, in order to not leak memory.
- 
+
+ The spectrum file releases its reference to the measurement, which de-allocates it, unless you hold a
+ `SpecUtils_CountedRef_Measurement` to it (in which case it lives until the last counted reference is
+ destroyed).  You do NOT own the removed measurement: do NOT call `SpecUtils_Measurement_destroy(measurement)`
+ on it, and do not access it through `measurement` after this call (unless through a counted reference you hold).
+
  @param instance The `SpecUtils_SpecFile` to remove the measurement from.
  @param measurement The measurement to remove.  Must be owned by the `instance`.
  @param do_cleanup If true, all sums and such are recalculated.  If false, you MUST call
         `SpecUtils_SpecFile_cleanup(instance)` before accessing any measurement, sample number, etc.
         Using a value of `false` is computationally advantageous if removing many measurements.
  @returns If measurement was successfully removed (i.e., the measurement was originally owned by the
-          spectrum file).  If true, the measurement may have been deallocated, and is no longer safe
-          to access (you should NOT destroy).
- 
+          spectrum file).  If false, nothing was changed.
+
  After calling this function, any pointers to detector names, or sample numbers, etc will be invalidated.
  */
 DLLEXPORT bool CALLINGCONVENTION
@@ -379,18 +448,19 @@ SpecUtils_SpecFile_remove_measurement( SpecUtils_SpecFile * instance,
                    const bool do_cleanup );
 
 /** Removes many `SpecUtils_Measurement` from the spectrum file.
- 
+
  The cleanup function will be called after removing the measurements.
- You must call `SpecUtils_Measurement_destroy(measurement)` for each removed
- measurement, after this call, or memory will be leaked.
- 
+ As with `SpecUtils_SpecFile_remove_measurement`, the spectrum file releases its references to the removed
+ measurements (de-allocating them, unless you hold counted references to them); do NOT call
+ `SpecUtils_Measurement_destroy(...)` on them, and do not access them after this call.
+
  @param instance The `SpecUtils_SpecFile` to remove the measurements from.
- @param measurements The array of measurements to remove.
+ @param measurements The array of measurements to remove.  A measurement listed more than once is removed once.
  @param number_to_remove The number of measurements in `measurements` to remove.
  @returns If all measurements were owned by the spectrum file, and removed them.
-          If any measurement passed in was not owned by the spectrum file, then no measurement
-          will not be removed, and false will be returned.
- 
+          If any measurement passed in was not owned by the spectrum file (or is NULL), then no measurement
+          will be removed, and false will be returned.
+
  After calling this function, any pointers to detector names, or sample numbers, etc will be invalidated.
  */
 DLLEXPORT bool CALLINGCONVENTION
@@ -426,17 +496,17 @@ DLLEXPORT bool CALLINGCONVENTION
 SpecUtils_SpecFile_modified( const SpecUtils_SpecFile * const instance );
   
 /** Sums the spectra and neutron counts of the specified measurements.
- 
- @param instance The `SpecUtils_SpecFile` to to cleanup.
+
+ @param instance The `SpecUtils_SpecFile` to sum measurements of.
  @param sample_numbers An array of sample numbers to sum over.
  @param number_sample_numbers The number of entries in `sample_numbers` to use.
  @param detector_names An array of strings holding the detector names to sum.
  @param number_detector_names The number of entries in `detector_names` to use.
  @returns a `SpecUtils_Measurement` you own, that is the sum over the specified sample
-        number and detector names.  You must call `SpecUtils_Measurement_destroy(measurement)`
-        or else there will be a memory leak.
-        Will return `NULL` if any sample numbers of detector names are invalid, or no valid measurements
-        are specified.
+        number and detector names.  You must call `SpecUtils_Measurement_destroy(measurement)` (or
+        add it to a spectrum file using `SpecUtils_SpecFile_add_measurement`) or else there will be a memory leak.
+        Will return `NULL` if any sample numbers or detector names are invalid (including NULL entries),
+        no sample numbers or detector names are specified, or a suitable energy calibration can not be found.
  */
 DLLEXPORT SpecUtils_Measurement * CALLINGCONVENTION
 SpecUtils_SpecFile_sum_measurements( const SpecUtils_SpecFile * const instance,
@@ -576,16 +646,21 @@ SpecUtils_SpecFile_contains_non_derived_data( const SpecUtils_SpecFile * const i
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_SpecFile_set_filename( SpecUtils_SpecFile *instance,
                                   const char * const filename );
-  
+
+/** Sets the file-level remarks.
+
+ `remarks` may be NULL if `number_remarks` is zero (which clears the remarks).  NULL entries are skipped.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_SpecFile_set_remarks( SpecUtils_SpecFile *instance,
                                  const char ** const remarks,
                                  const uint32_t number_remarks );
-  
+
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_SpecFile_add_remark( SpecUtils_SpecFile *instance,
                                 const char * const remark );
-  
+
+/** Sets the file-level parse warnings; same conventions as `SpecUtils_SpecFile_set_remarks`. */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_SpecFile_set_parse_warnings( SpecUtils_SpecFile *instance,
                                         const char ** const warnings,
@@ -636,8 +711,9 @@ SpecUtils_SpecFile_change_detector_name( SpecUtils_SpecFile *instance,
                             const char * const new_name );
   
 /** Sets the spectrum files energy calibration using a .CALp file.
-   
-  @returns if was successful
+
+  @param CALp_filepath The UTF-8 encoded path of the CALp file.
+  @returns if was successful (false if either input is NULL).
 */
 DLLEXPORT bool CALLINGCONVENTION
 set_energy_calibration_from_CALp_file( SpecUtils_SpecFile *instance,
@@ -687,7 +763,9 @@ SpecUtils_SpecFile_set_measurement_start_time_str( SpecUtils_SpecFile *instance,
                                     const SpecUtils_Measurement * const measurement );
   
 /** Sets the remarks for the specified measurement.
-   
+
+  `remarks` may be NULL if `number_remarks` is zero (which clears the remarks).  NULL entries are skipped.
+
   Returns if successful (i.e., if measurement was owned by the `SpecUtils_SpecFile`).
 */
 DLLEXPORT bool CALLINGCONVENTION
@@ -737,59 +815,84 @@ SpecUtils_SpecFile_set_measurement_contained_neutrons( SpecUtils_SpecFile *insta
 
   
   
+/** Sets the energy calibration of a measurement owned by the spectrum file.
+
+ The measurement shares the calibration `energy_cal` refers to (you still own, and must destroy, `energy_cal`).
+
+ @returns if successful (measurement owned by the file, and calibration compatible with its number of channels).
+ */
 DLLEXPORT bool CALLINGCONVENTION
 SpecUtils_SpecFile_set_measurement_energy_calibration( SpecUtils_SpecFile *instance,
-                         SpecUtils_CountedRef_EnergyCal *energy_cal,
+                         const SpecUtils_CountedRef_EnergyCal * const energy_cal,
                          const SpecUtils_Measurement * const measurement );
-  
-  
+
+
 // Measurement
-/** Creates a initialized `SpecUtils::Measurement` object. 
- 
- You must either add the returned pointer to a `SpecUtils_SpecFile`, or call
- `SpecUtils_Measurement_destroy(instance)` on result to not leak memory.
- 
+/** Creates a initialized `SpecUtils::Measurement` object.
+
+ You own the returned measurement: you must either add it to a `SpecUtils_SpecFile` (which then takes
+ ownership), or call `SpecUtils_Measurement_destroy(instance)` on it to not leak memory.
+ Returns NULL only if memory allocation fails.
+
  \sa `SpecUtils_SpecFile_add_measurement`
  */
 DLLEXPORT SpecUtils_Measurement * CALLINGCONVENTION
-SpecUtils_Measurement_create();
+SpecUtils_Measurement_create( void );
 
-/** Creates a copy of a `SpecUtils::Measurement`.
- 
- You must either add the returned pointer to a `SpecUtils_SpecFile`, or call
- `SpecUtils_Measurement_destroy(instance)` on result to not leak memory.
+/** Creates a copy of a `SpecUtils::Measurement` (which may be one owned by a `SpecUtils_SpecFile`).
+
+ You own the returned measurement: you must either add it to a `SpecUtils_SpecFile`, or call
+ `SpecUtils_Measurement_destroy(instance)` on it to not leak memory.
+ Returns NULL if `instance` is NULL, or on failure.
  */
 DLLEXPORT SpecUtils_Measurement * CALLINGCONVENTION
 SpecUtils_Measurement_clone( const SpecUtils_Measurement * const instance );
-  
+
+/** De-allocates a measurement you own (see `SpecUtils_Measurement_create`).
+
+ Measurements you do not own - those owned by a `SpecUtils_SpecFile` (including ones you have added to, or
+ removed from, a file), or obtained from a counted reference - must not be passed to this function; doing so
+ is detected and ignored (with an error message printed to stderr).  A NULL `instance` is a no-op.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_destroy( SpecUtils_Measurement *instance );
 
 DLLEXPORT uint32_t CALLINGCONVENTION
 SpecUtils_Measurement_memmorysize( const SpecUtils_Measurement * const instance );
 
-/** Sets the `lhs` equal to the `rhs`. */
+/** Sets the `lhs` equal to the `rhs`.
+
+ Note: the `SpecUtils_Measurement_*` setters (this one included) modify the measurement directly, so should
+ only be used on measurements you own (see `SpecUtils_Measurement_create`), not ones owned by a
+ `SpecUtils_SpecFile`.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_set_equal( SpecUtils_Measurement *lhs, const SpecUtils_Measurement *rhs );
-  
+
 /** Resets the Measurement to the same state as when initially allocated. */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_reset( SpecUtils_Measurement *instance );
-  
+
 /** Returns the measurement description. Zero terminated, and non-null. */
 DLLEXPORT const char * CALLINGCONVENTION
 SpecUtils_Measurement_description( const SpecUtils_Measurement * const instance );
 
-  
+/** Sets the measurement description (stored as a remark starting with "Description:").
+
+ A NULL or empty `description` removes any existing description.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_set_description( SpecUtils_Measurement *instance,
                                       const char * const description );
 
-/** Returns the measurement description. Zero terminated, and non-null. */
+/** Returns the measurement source string. Zero terminated, and non-null. */
 DLLEXPORT const char * CALLINGCONVENTION
 SpecUtils_Measurement_source_string( const SpecUtils_Measurement * const instance );
-  
-/** This is a GADRAS specific function - it actually adds a remark to Measurement that starts with "Source:" */
+
+/** This is a GADRAS specific function - it actually adds a remark to Measurement that starts with "Source:"
+
+ A NULL or empty `source_string` removes any existing source string.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_set_source_string( SpecUtils_Measurement *instance,
                                         const char * const source_string );
@@ -829,7 +932,7 @@ SpecUtils_Measurement_set_title( SpecUtils_Measurement *instance,
  A returned value of zero indicates no time available.
  */
 DLLEXPORT int64_t CALLINGCONVENTION
-SpecUtils_Measurement_start_time_usecs( SpecUtils_Measurement *instance );
+SpecUtils_Measurement_start_time_usecs( const SpecUtils_Measurement * const instance );
   
 /** Sets the start time of the measurement, using micro-seconds since the UNIX epoch to define the time. */
 DLLEXPORT void CALLINGCONVENTION
@@ -840,7 +943,8 @@ SpecUtils_Measurement_set_start_time_usecs( SpecUtils_Measurement *instance,
   string.  Recommend using VAX (ex "19-Sep-2014 14:12:01.62") or ISO (ex "2014-04-14T14:12:01.621543"), so
   it is not ambiguous.
      
-  @returns if successful (valid date/time string).
+  @returns if successful (valid date/time string).  If not successful (including a NULL `start_time_str`), the
+           start time is cleared (i.e., set to invalid).
 */
 DLLEXPORT bool CALLINGCONVENTION
 SpecUtils_Measurement_set_start_time_str( SpecUtils_Measurement *instance,
@@ -877,19 +981,22 @@ DLLEXPORT const float * CALLINGCONVENTION
 SpecUtils_Measurement_energy_bounds( const SpecUtils_Measurement * const instance );
 
 /** Returns a pointer to the energy calibration for this measurement.
- 
- You do NOT own the object pointed to by the returned answer.  
- Do NOT call `SpecUtils_CountedRef_EnergyCal_destroy(instance)`
- or `SpecUtils_EnergyCal_make_counted_ref(instance)` on the returned pointer.
+
+ You do NOT own the object pointed to by the returned answer; it is valid only until the measurement's energy
+ calibration is changed (or the measurement de-allocated).
+ Do NOT call `SpecUtils_EnergyCal_destroy(instance)` or `SpecUtils_EnergyCal_make_counted_ref(instance)` on
+ the returned pointer; use `SpecUtils_Measurement_energy_calibration_ref` if you need a reference that stays
+ valid.
+ A measurement without an energy calibration returns a calibration of type `SpecUtils_EnergyCal_InvalidEquationType`.
  */
 DLLEXPORT const SpecUtils_EnergyCal * CALLINGCONVENTION
 SpecUtils_Measurement_energy_calibration( const SpecUtils_Measurement * const instance );
-  
+
 /** Returns a pointer to a `shared_ptr<const SpecUtils::EnergyCalibration>` object.
-   
+
  You own the object pointed to by the returned answer - so you need to call
  `SpecUtils_CountedRef_EnergyCal_destroy(instance)`, or else it will be a memory leak.
- 
+
  Returned pointer will be `NULL` if measurement didnt have energy calibration set.
 */
 DLLEXPORT const SpecUtils_CountedRef_EnergyCal * CALLINGCONVENTION
@@ -957,9 +1064,18 @@ SpecUtils_Measurement_latitude( const SpecUtils_Measurement * const instance );
 DLLEXPORT double CALLINGCONVENTION
 SpecUtils_Measurement_longitude( const SpecUtils_Measurement * const instance );
   
+/** Returns the number of micro-seconds since the UNIX epoch of the GPS position reading.
+
+ A returned value of zero indicates no time available.
+ */
 DLLEXPORT int64_t CALLINGCONVENTION
 SpecUtils_Measurement_position_time_microsec( const SpecUtils_Measurement * const instance );
-  
+
+/** Sets the GPS coordinates of the measurement.
+
+ @param position_time_microsec The time of the GPS reading, in micro-seconds since the UNIX epoch.
+        Use a value of 0 to indicate not available.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_set_position( SpecUtils_Measurement *instance,
                                      const double longitude,
@@ -988,17 +1104,21 @@ SpecUtils_Measurement_quality_status( const SpecUtils_Measurement * const instan
 DLLEXPORT enum SpecUtils_SourceType CALLINGCONVENTION
 SpecUtils_Measurement_source_type( const SpecUtils_Measurement * const instance );
 
-DLLEXPORT void
+DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_set_source_type( SpecUtils_Measurement *instance,
                                         const enum SpecUtils_SourceType type );
-    
+
 DLLEXPORT uint32_t CALLINGCONVENTION
 SpecUtils_Measurement_number_remarks( const SpecUtils_Measurement * const instance );
-  
+
 DLLEXPORT const char * CALLINGCONVENTION
 SpecUtils_Measurement_remark( const SpecUtils_Measurement * const instance,
                                const uint32_t remark_index );
-  
+
+/** Sets the measurement's remarks.
+
+ `remarks` may be NULL if `number_remarks` is zero (which clears the remarks).  NULL entries are skipped.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_Measurement_set_remarks( SpecUtils_Measurement *instance,
                                     const char **remarks,
@@ -1027,61 +1147,94 @@ SpecUtils_Measurement_combine_gamma_channels( SpecUtils_Measurement *instance,
                                                const uint32_t nchannel );
   
 /** Changes the channel energies to match the provided energy calibration.
-   
+
   Does not change the energy of peaks, but does change the channel numbers of peaks, and counts of
   the channels, and possibly even the number of channels.
+
+  @returns if successful (false if either input is NULL, or the calibration is invalid).
 */
 DLLEXPORT bool CALLINGCONVENTION
 SpecUtils_Measurement_rebin( SpecUtils_Measurement *instance,
                               const SpecUtils_CountedRef_EnergyCal * const cal );
-    
+
 /** Sets the energy calibration of the Measurement.
-   
-  Does not change the channel counts, or channel numbers of peaks, but (may) change the energy of peaks
-   
+
+  Does not change the channel counts, or channel numbers of peaks, but (may) change the energy of peaks.
+  The measurement shares the calibration `cal` refers to (you still own, and must destroy, `cal`).
+
   @returns If the new energy calibration is applied.  Change of calibration may not be applied if the input calibration
-            has the wrong number of channels, is invalid, etc
+            has the wrong number of channels, is invalid, either input is NULL, etc
   */
 DLLEXPORT bool CALLINGCONVENTION
 SpecUtils_Measurement_set_energy_calibration( SpecUtils_Measurement *instance,
                                                const SpecUtils_CountedRef_EnergyCal * const cal );
-    
-  
-  
+
+
+
 /** Create a SpecUtils::EnergyCalibration object.
   You will need to set calibration coefficients before it will be useful.
-   
-  You need to either call `SpecUtils_EnergyCal_destroy(instance)` for the returned
-  result, or call
+
+  You own the returned object: you need to either call `SpecUtils_EnergyCal_destroy(instance)` for the
+  returned result, or hand it to `SpecUtils_EnergyCal_make_counted_ref(instance)` (after setting its
+  coefficients), to not leak memory.
+  Returns NULL only if memory allocation fails.
 */
 DLLEXPORT SpecUtils_EnergyCal * CALLINGCONVENTION
-SpecUtils_EnergyCal_create();
-    
-/** De-allocates a EnergyCalibration. */
+SpecUtils_EnergyCal_create( void );
+
+/** De-allocates an EnergyCalibration you own (i.e., created by `SpecUtils_EnergyCal_create()`, and not
+ passed to `SpecUtils_EnergyCal_make_counted_ref`).
+
+ Other pointers (e.g., from `SpecUtils_Measurement_energy_calibration`, `SpecUtils_EnergyCal_ptr_from_ref`,
+ or ones already passed to `SpecUtils_EnergyCal_make_counted_ref`) must not be passed to this function; doing
+ so is detected and ignored (with an error message printed to stderr).  A NULL `instance` is a no-op.
+ */
 DLLEXPORT void CALLINGCONVENTION
 SpecUtils_EnergyCal_destroy( SpecUtils_EnergyCal *instance );
-    
-DLLEXPORT SpecUtils_CountedRef_EnergyCal * CALLINGCONVENTION
-SpecUtils_CountedRef_EnergyCal_create();
-    
-DLLEXPORT void CALLINGCONVENTION
-SpecUtils_CountedRef_EnergyCal_destroy( SpecUtils_CountedRef_EnergyCal *instance );
 
-  /** Returns the `SpecUtils_EnergyCal` pointer owned by a `SpecUtils_CountedRef_EnergyCal`
-   
-   Do NOT call `SpecUtils_EnergyCal_destroy(instance)` on the returned result - its lifetime is managed
-   by the counted ref pointer you passed in
-   */
+/** Creates a counted reference to a new, default constructed, energy calibration, which is of type
+ `SpecUtils_EnergyCal_InvalidEquationType` until you set its coefficients.
+
+ It is usually easier to use `SpecUtils_EnergyCal_create()`, set its coefficients, and then call
+ `SpecUtils_EnergyCal_make_counted_ref(...)`.
+
+ You must call `SpecUtils_CountedRef_EnergyCal_destroy(...)` on the result, or else it will be a memory leak.
+ */
+DLLEXPORT SpecUtils_CountedRef_EnergyCal * CALLINGCONVENTION
+SpecUtils_CountedRef_EnergyCal_create( void );
+
+/** De-allocates a `SpecUtils_CountedRef_EnergyCal` (releasing one reference to the energy calibration; the
+ calibration itself is de-allocated when no measurement, or other counted reference, uses it).
+ A NULL `instance` is a no-op.
+ */
+DLLEXPORT void CALLINGCONVENTION
+SpecUtils_CountedRef_EnergyCal_destroy( const SpecUtils_CountedRef_EnergyCal *instance );
+
+/** Returns the `SpecUtils_EnergyCal` pointer owned by a `SpecUtils_CountedRef_EnergyCal`
+
+ Do NOT call `SpecUtils_EnergyCal_destroy(instance)` on the returned result - its lifetime is managed
+ by the counted ref pointer you passed in (it is valid while that counted reference, or any measurement
+ using this calibration, is alive).
+ */
 DLLEXPORT const SpecUtils_EnergyCal * CALLINGCONVENTION
-SpecUtils_EnergyCal_ptr_from_ref( SpecUtils_CountedRef_EnergyCal *instance );
-   
-   /** Converts the passed in `SpecUtils_EnergyCal` object to a `SpecUtils_CountedRef_EnergyCal`,
-    which will then manage the `SpecUtils_EnergyCal` lifetime.
-    
-    The `SpecUtils_EnergyCal` you pass in must have been created using `SpecUtils_EnergyCal_create()`
-    and must not have been passed to this function before.  Also you must NOT call
-    `SpecUtils_EnergyCal_destroy(instance)` for the `SpecUtils_EnergyCal` passed in.
-    */
+SpecUtils_EnergyCal_ptr_from_ref( const SpecUtils_CountedRef_EnergyCal * const instance );
+
+/** Converts the passed in `SpecUtils_EnergyCal` object to a `SpecUtils_CountedRef_EnergyCal`,
+ which will then manage the `SpecUtils_EnergyCal` lifetime.
+
+ The `SpecUtils_EnergyCal` you pass in must have been created using `SpecUtils_EnergyCal_create()`
+ and must not have been passed to this function before (if it was, or is not a calibration you own,
+ NULL is returned).
+
+ After a successful call you no longer own `instance`:
+ - you must NOT call `SpecUtils_EnergyCal_destroy(instance)` (doing so is detected and ignored), and
+ - once a measurement uses `instance`, the `SpecUtils_EnergyCal_set_*` functions will return false if you try
+   to change its number of channels; other changes apply to every measurement sharing it.
+ You may use `instance` for as long as the returned counted reference (or any measurement you set this
+ calibration on) is alive.
+
+ You must call `SpecUtils_CountedRef_EnergyCal_destroy(...)` on the result, or else it will be a memory leak.
+ */
 DLLEXPORT SpecUtils_CountedRef_EnergyCal * CALLINGCONVENTION
 SpecUtils_EnergyCal_make_counted_ref( SpecUtils_EnergyCal *instance );
     
@@ -1129,8 +1282,10 @@ DLLEXPORT const float * CALLINGCONVENTION
 SpecUtils_EnergyCal_channel_energies( const SpecUtils_EnergyCal * const instance );
     
 /** Sets the polynomial coefficients, and non-linear deviation pairs for the energy calibration object.
-   
-  @param instance The `SpecUtils_EnergyCal` to modify.
+
+  @param instance The `SpecUtils_EnergyCal` to modify; must be a calibration you own (i.e., created by
+         `SpecUtils_EnergyCal_create()` and not yet passed to `SpecUtils_EnergyCal_make_counted_ref`), or
+         else false is returned.  This applies to all the `SpecUtils_EnergyCal_set_*` functions.
   @param num_channels The number of channels this energy calibration is for.
   @param coeffs The array of polynomial energy calibration coefficients.
   @param number_coeffs The number of entries in the `coeffs` array.  Must be at least two coefficients.
@@ -1193,9 +1348,11 @@ SpecUtils_EnergyCal_set_lower_channel_energy( SpecUtils_EnergyCal * instance,
                                               const float * const channel_energies );
 
 /** Returns the fractional channel number a given energy corresponds to.
-   
-  If energy calibration coefficients are not set, then will return -999.9.
-   
+
+  If energy calibration coefficients are not set (or `instance` is NULL), then will return -999.9.
+  Will also return -999.9 for a `SpecUtils_EnergyCal_LowerChannelEdge` calibration, if the energy
+  is outside the calibrations energy range.
+
   \sa SpecUtils_EnergyCal_valid
 */
 DLLEXPORT double CALLINGCONVENTION
@@ -1204,8 +1361,10 @@ SpecUtils_EnergyCal_channel_for_energy( const SpecUtils_EnergyCal * const instan
 
 /** Returns the energy for a fractional channel.  That is, if channel is an integer, will return the lower energy of channel, and if
    the fractional part of the channel is 0.5, will return the midpoint of the channel.
-   
-   If energy calibration coefficients are not set, then will return -999.9.
+
+   If energy calibration coefficients are not set (or `instance` is NULL), then will return -999.9.
+   Will also return -999.9 for a `SpecUtils_EnergyCal_LowerChannelEdge` calibration, if the channel is
+   negative, or past the last channel.
 */
 DLLEXPORT double CALLINGCONVENTION
 SpecUtils_EnergyCal_energy_for_channel( const SpecUtils_EnergyCal * const instance,

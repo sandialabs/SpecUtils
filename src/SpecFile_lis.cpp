@@ -46,9 +46,11 @@ namespace
     double intpart;
     double fractpart = modf( ole_dt, &intpart );
     
-    const double max_long = static_cast<double>( numeric_limits<date::sys_days::rep>::max() );
+    // time_point_t counts int64 microseconds, which overflows past ~1.07E8 days (~292k years), so
+    //  limit the day count to well within that.
+    const double max_days = 1.0E8;
     
-    if( fabs(intpart) > max_long )
+    if( fabs(intpart) > max_days )
       return (intpart > 0.0) ? SpecUtils::time_point_t::max() : SpecUtils::time_point_t::min();
     
     const date::days::rep days = static_cast<date::days::rep>( intpart );
@@ -91,8 +93,12 @@ bool SpecFile::load_ortec_listmode_file( const std::string &filename )
   
 bool SpecFile::load_from_ortec_listmode( std::istream &input )
 {
+  reset();
+  
   if( !input.good() )
     return false;
+  
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
   
   const streampos orig_pos = input.tellg();
   

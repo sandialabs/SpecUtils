@@ -934,10 +934,13 @@ bool SpecFile::load_from_spectraline_spex( std::istream &input )
       throw runtime_error( "Couldn't find UTF-16LE SPECTR=" );
 
     size_t spec_start = tag_pos + 14; // size of UTF-16LE "SPECTR="
-    // Skip optional UTF-16LE CR/LF following the tag.
-    if( spec_start + 2 <= raw.size() && raw[spec_start] == '\r' && raw[spec_start+1] == '\0' )
-      spec_start += 2;
-    if( spec_start + 2 <= raw.size() && raw[spec_start] == '\n' && raw[spec_start+1] == '\0' )
+    // Skip optional UTF-16LE CR/LF following the tag.  The spectrum is whole int32 channels, so a
+    //  lone CR or LF is not skipped if the bytes from here are already a multiple of 4; they are
+    //  then the start of a channel-0 count of 13 or 10.
+    if( (spec_start + 4 <= raw.size()) && (raw.compare( spec_start, 4, "\r\0\n\0", 4 ) == 0) )
+      spec_start += 4;
+    else if( (spec_start + 2 <= raw.size()) && (((raw.size() - spec_start) % 4) != 0)
+            && ((raw[spec_start] == '\r') || (raw[spec_start] == '\n')) && (raw[spec_start+1] == '\0') )
       spec_start += 2;
 
     if( spec_start >= raw.size() )

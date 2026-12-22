@@ -92,6 +92,15 @@ public final class HandleCleaner {
         return phantom;
     }
 
+    /**
+     * @return the number of cleanup actions still registered (i.e., wrappers
+     *         neither closed nor yet cleaned up after being garbage
+     *         collected). Intended for tests and diagnostics.
+     */
+    public static int registeredCount() {
+        return REGISTERED.size();
+    }
+
     private static void runCleanupLoop() {
         while (true) {
             try {

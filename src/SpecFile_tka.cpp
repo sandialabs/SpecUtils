@@ -47,6 +47,9 @@ namespace SpecUtils
 {
 bool SpecFile::load_tka_file( const std::string &filename )
 {
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
+  reset();
+  
 #ifdef _WIN32
   ifstream input( convert_from_utf8_to_utf16(filename).c_str(), ios_base::binary|ios_base::in );
 #else
@@ -81,6 +84,9 @@ bool SpecFile::load_from_tka( std::istream &input )
    since these are hard to tell apart from TKA files: the CSV/TXT parser declines headerless
    single-column data, and leaves it for here.  See `is_tka` below for how they are distinguished.
    */
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
+  reset();
+
   if( !input.good() )
     return false;
   

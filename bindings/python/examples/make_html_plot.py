@@ -117,4 +117,4 @@ SpecUtils.write_d3_html( f, spectra_to_plot, options )
 
 print( "Wrote output.html" )
 
-exit( 1 )
+exit( 0 )

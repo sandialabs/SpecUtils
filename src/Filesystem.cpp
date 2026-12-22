@@ -599,10 +599,22 @@ std::string parent_path( const std::string &path )
   //"/usr/" -> "/"
   //"usr" -> ""
   //"." -> ""
+#if( __APPLE__ )
+  // macOS basename()/dirname() return a process-wide static buffer, so concurrent calls can get
+  //  another thread's result; the `_r` variants give identical results into our own buffers.
+  char bname_buf[MAXPATHLEN + 1] = { '\0' };
+  char dname_buf[MAXPATHLEN + 1] = { '\0' };
+  const auto path_basename = [&bname_buf]( char *p ) -> char * { return basename_r( p, bname_buf ); };
+  const auto path_dirname = [&dname_buf]( char *p ) -> char * { return dirname_r( p, dname_buf ); };
+#else
+  const auto path_basename = []( char *p ) -> char * { return basename( p ); };
+  const auto path_dirname = []( char *p ) -> char * { return dirname( p ); };
+#endif
+  
   vector<char> pathvec( path.size() + 1 );
   memcpy( &(pathvec[0]), path.c_str(), path.size() + 1 );
   
-  char *bname = basename( &(pathvec[0]) );
+  char *bname = path_basename( &(pathvec[0]) );
   
   if( !bname )
     throw runtime_error( "Failed to make path in parent_path" );
@@ -610,7 +622,7 @@ std::string parent_path( const std::string &path )
   int nparent = 0;
   while( strcmp(bname,"..") == 0 )
   {
-    char *parname = dirname( &(pathvec[0]) );
+    char *parname = path_dirname( &(pathvec[0]) );
     if( !parname )
     {
       // I think we can get here for like invalid utf-8 characters or something, or maybe
@@ -623,12 +635,12 @@ std::string parent_path( const std::string &path )
     pathvec[newlen] = '\0';
     
     ++nparent;
-    bname = basename( &(pathvec[0]) );
+    bname = path_basename( &(pathvec[0]) );
   }
   
   for( int i = 0; i < nparent; ++i )
   {
-    char *parname = dirname( &(pathvec[0]) );
+    char *parname = path_dirname( &(pathvec[0]) );
     size_t newlen = strlen(parname);
     pathvec.resize( newlen + 1 );
     pathvec[newlen] = '\0';
@@ -636,7 +648,7 @@ std::string parent_path( const std::string &path )
   
   //dirname is supposedly thread safe, and also you arent supposed to free what
   //  it returns
-  char *parname = dirname( &(pathvec[0]) );
+  char *parname = path_dirname( &(pathvec[0]) );
 
   if( !parname )
     throw runtime_error( "Failed to make dirname in parent_path" );

@@ -84,6 +84,9 @@ namespace  SpecUtils
   /** Parses a string like "25°47\"17.820' N" or "80°19\"25.500' W" into the
    apropriate degrees
    
+   Requires degrees, minutes, and seconds (any may have a decimal part), followed by a
+   direction letter (N, S, E, or W; case-insensitive), where S and W give negative values.
+   
    @return on success returns parsed value, or on failure returns -999.9
    */
   double conventional_lat_or_long_str_to_flt( std::string input );
@@ -274,7 +277,8 @@ Integral float_to_integral( float d )
    */
   
     const float orig = d;
-    static constexpr int max_exp = std::is_signed<Integral>() ? ((sizeof(float)*8)-1) : (sizeof(float)*8);
+    // Number of value bits of Integral (e.g., 31 for int32_t, 64 for uint64_t); |d| < 2^max_exp fits.
+    static constexpr int max_exp = std::numeric_limits<Integral>::digits;
   
     if( IsNan(d) || IsInf(d) )
       return 0;

@@ -411,10 +411,11 @@ bool SpecFile::write_integer_chn( ostream &ostr, set<int> sample_nums,
   ostr.write( buffer, 2 );
   //index=8
   
-  double rt50 = 50.0 * std::max(summed->real_time_,0.0f);
+  // Negative and NaN times become zero (`std::max(NaN,0.0f)` is NaN, and casting NaN is UB)
+  double rt50 = 50.0 * ((summed->real_time_ > 0.0f) ? summed->real_time_ : 0.0f);
   rt50 = std::min( rt50, static_cast<double>(std::numeric_limits<uint32_t>::max()) );
   
-  double lt50 = 50.0f * std::max(summed->live_time_,0.0f);
+  double lt50 = 50.0f * ((summed->live_time_ > 0.0f) ? summed->live_time_ : 0.0f);
   lt50 = std::min( lt50, static_cast<double>(std::numeric_limits<uint32_t>::max()) );
   
   const uint32_t realTimeTimesFifty = static_cast<uint32_t>( rt50 );
@@ -534,10 +535,11 @@ bool SpecFile::write_integer_chn( ostream &ostr, set<int> sample_nums,
   if( detdesc.length() > 63 )
     detdesc = detdesc.substr(0,63);
   
+  // Each description field is a length byte, then 63 bytes of zero-padded text
   uint8_t len = static_cast<uint8_t>( detdesc.size() );
   ostr.write( (const char *)&len, 1 );
-  ostr.write( detdesc.c_str(), len+1 );
-  for( size_t i = len+1; i < 63; ++i )
+  ostr.write( detdesc.c_str(), len );
+  for( size_t i = len; i < 63; ++i )
     ostr.write( "\0", 1 );
   
   string titlestr;
@@ -548,8 +550,8 @@ bool SpecFile::write_integer_chn( ostream &ostr, set<int> sample_nums,
     titlestr = titlestr.substr(0,63);
   len = static_cast<uint8_t>( titlestr.size() );
   ostr.write( (const char *)&len, 1 );
-  ostr.write( titlestr.c_str(), len+1 );
-  for( size_t i = len+1; i < 63; ++i )
+  ostr.write( titlestr.c_str(), len );
+  for( size_t i = len; i < 63; ++i )
     ostr.write( "\0", 1 );
   
   for( size_t i = 0; i < 128; ++i )

@@ -45,7 +45,8 @@ extern "C"
  @param instance The SpecUtils_SpecFile to load into (must be created with SpecUtils_SpecFile_create)
  @param data Pointer to the file data in WASM memory
  @param length Number of bytes in data
- @param filename_hint The original filename - used for format detection (e.g., "file.spc")
+ @param filename_hint The original filename - used for format detection (e.g., "file.spc"), and
+        what `SpecUtils_SpecFile_filename(instance)` will return after a successful load.
  @returns true if parsing succeeded
  */
 EMSCRIPTEN_KEEPALIVE
@@ -83,6 +84,11 @@ bool SpecUtils_load_from_buffer( SpecUtils_SpecFile *instance,
   const bool ok = spec->load_file( tmp_path, SpecUtils::ParserType::Auto, hint );
 
   remove( tmp_path );
+
+  // The parsers record the path they read from, which here is the (now deleted) temp file, so
+  //  report the caller's filename instead.
+  if( ok )
+    spec->set_filename( hint );
 
   return ok;
 }

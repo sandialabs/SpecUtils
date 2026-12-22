@@ -318,10 +318,13 @@ static std::array< byte_type, sizeof(int64_t) > convert_to_CAM_duration(const fl
 // CAM double to double
 static double convert_from_CAM_double(const std::vector<uint8_t>& data, size_t pos)
 {
-    validate_bounds( data, pos, sizeof(double_t), "convert_from_CAM_double" );
+    // A CAM double is 8 bytes; use `double`, not `double_t`, which can be wider (e.g., 12-byte
+    //  long double on 32-bit x87 builds) and would over-read here and overflow `temp_d` below.
+    static_assert( sizeof(double) == 8, "CAM doubles are 8 bytes" );
+    validate_bounds( data, pos, sizeof(double), "convert_from_CAM_double" );
 
     const size_t word_size = 2;
-    std::array<uint8_t, sizeof(double_t)> temp = { 0x00 };
+    std::array<uint8_t, sizeof(double)> temp = { 0x00 };
 
     // Perform word swap
     for (size_t i = 0; i < word_size; i++)
@@ -335,7 +338,7 @@ static double convert_from_CAM_double(const std::vector<uint8_t>& data, size_t p
 
     // Convert bytes back to double
     double temp_d;
-    std::memcpy(&temp_d, temp.data(), sizeof(double_t)); // Safely copy the bytes into a double
+    std::memcpy(&temp_d, temp.data(), sizeof(double)); // Safely copy the bytes into a double
 
     // scale to the double value
     return temp_d / 4.0;
@@ -648,6 +651,18 @@ CAMIO::CAMIO()
 
 void CAMIO::ReadFile(const std::vector<byte_type>& fileData) {
     
+    // Clear what the Get...() accessors cached from any previously read file, so they read this one.
+    fileLines.clear();
+    fileNuclides.clear();
+    filePeaks.clear();
+    fileSpectrum.clear();
+    fileEneCal.clear();
+    fileShapeCal.clear();
+    efficiencyModel = EfficiencyModel::NotReadin;
+    efficiencyPoints.clear();
+    peaks.clear();
+    det_info = DetInfo();
+
     // set the readData pointer to point to the file data
     readData = std::make_shared<std::vector<byte_type>>(fileData);
     // Read the header
@@ -992,6 +1007,15 @@ void CAMIO::ReadNuclidesBlock(size_t pos, uint16_t records) {
 
 }
 
+// The last channel of a peak's ROI, computed in 64 bits and clamped, since the file-controlled
+//  `leftChannel` can be anything, and `leftChannel + width - 1` could overflow an int.
+static int peak_right_channel( const int leftChannel, const uint16_t width )
+{
+    const int64_t right = static_cast<int64_t>(leftChannel) + width - 1;
+    const int64_t min_int = std::numeric_limits<int>::min(), max_int = std::numeric_limits<int>::max();
+    return static_cast<int>( std::max( min_int, std::min( max_int, right ) ) );
+}
+
 // read the peaks block
 void CAMIO::ReadPeaksBlock(size_t pos, uint16_t records) {
     if( (pos + 0x22 + 2) > readData->size() )
@@ -1049,7 +1073,7 @@ void CAMIO::ReadPeaksBlock(size_t pos, uint16_t records) {
         peak.LeftChannel = ReadUInt32(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::LeftChannel));
         //  `Width` is 16 bits - reading it as a longword would pull in `Continuum` (0x0C) as its
         //  high bytes.  `GetPeaks()` has always read it as 16 bits; this used to disagree.
-        peak.RightChannel = peak.LeftChannel + ReadUInt16(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::Width)) - 1;
+        peak.RightChannel = peak_right_channel( peak.LeftChannel, ReadUInt16(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::Width)) );
 
         tempPeaks.push_back(peak);
     }
@@ -1083,31 +1107,38 @@ std::vector<Line>& CAMIO::GetLines() {
         uint16_t numRec = ReadUInt16(*readData, pos + 0x1E);
         uint16_t headSize = ReadUInt16(*readData, pos + 0x10);
 
-        // Records must advance through the data; a zero record size with multiple records would
-        //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
-        //  huge number of objects.
-        if( (recSize == 0) && (numRec > 1) )
-          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
+        // The number of bytes read from each line record
+        const size_t maxOffset = std::max({
+            static_cast<size_t>(LineParameterLocation::Energy) + 4,
+            static_cast<size_t>(LineParameterLocation::EnergyUncertainty) + 4,
+            static_cast<size_t>(LineParameterLocation::Abundance) + 4,
+            static_cast<size_t>(LineParameterLocation::AbundanceUncertainty) + 4,
+            static_cast<size_t>(LineParameterLocation::IsKeyLine) + 1,
+            static_cast<size_t>(LineParameterLocation::NuclideIndex) + 1,
+            static_cast<size_t>(LineParameterLocation::NoWeightMean) + 1
+        });
+
+        // Records must not overlap; a record size smaller than the fields read from each record
+        //  (e.g., 0 or 1) would re-read the same bytes up to 65535 times (per block), letting a
+        //  tiny file create a huge number of objects.  Genie writes 0x85 byte line records.
+        if( (recSize < maxOffset) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: line record size smaller than a line" );
 
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation
             if( (recSize > 0) && (i > (std::numeric_limits<size_t>::max() / recSize)) )
               throw std::out_of_range( "GetLines: record index * recSize would overflow" );
 
+            // Nuclide records refer to lines by a 16-bit line number, so a valid file has no more
+            //  lines than this (several directory entries can otherwise re-read the same data).
+            if( fileLines.size() >= 0xFFFF )
+              throw std::runtime_error( "GetLines: too many lines" );
+
             // Use explicit size_t casts to avoid uint16_t overflow in offset calculation
             const size_t loc = pos + static_cast<size_t>(headSize) + static_cast<size_t>(recOffset) +
                                (i * static_cast<size_t>(recSize));
 
             // Validate bounds before accessing line data
-            const size_t maxOffset = std::max({
-                static_cast<size_t>(LineParameterLocation::Energy) + 4,
-                static_cast<size_t>(LineParameterLocation::EnergyUncertainty) + 4,
-                static_cast<size_t>(LineParameterLocation::Abundance) + 4,
-                static_cast<size_t>(LineParameterLocation::AbundanceUncertainty) + 4,
-                static_cast<size_t>(LineParameterLocation::IsKeyLine) + 1,
-                static_cast<size_t>(LineParameterLocation::NuclideIndex) + 1,
-                static_cast<size_t>(LineParameterLocation::NoWeightMean) + 1
-            });
             validate_bounds( *readData, loc, maxOffset, "GetLines: reading line data" );
 
             Line line{};
@@ -1163,16 +1194,21 @@ std::vector<Nuclide>& CAMIO::GetNuclides() {
         uint32_t lineListOffset = 0x0;
         uint16_t lineListLoc = recSize;
 
-        // Records must advance through the data; a zero record size with multiple records would
+        // Records must not overlap; the line list starts at `recSize`, after the fixed fields (the
+        //  last being HalfLifeUncertainty, at 0x89).  A smaller record size (e.g., 0 or 1) would
         //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
-        //  huge number of objects.
-        if( (recSize == 0) && (numRec > 1) )
-          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
+        //  huge number of objects.  Genie writes 0x227 to 0x23B byte nuclide records.
+        if( (recSize < (NuclideParameterLocation::HalfLifeUncertainty + 8)) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: nuclide record size smaller than a nuclide" );
 
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation
             if( (recSize > 0) && (i > (std::numeric_limits<size_t>::max() / recSize)) )
               throw std::out_of_range( "GetNuclides: record index * recSize would overflow" );
+
+            // Sanity limit, as several directory entries can re-read the same data.
+            if( fileNuclides.size() >= 0xFFFF )
+              throw std::runtime_error( "GetNuclides: too many nuclides" );
 
             // Use explicit size_t casts to avoid uint16_t overflow in offset calculation
             const size_t loc = pos + static_cast<size_t>(headSize) + static_cast<size_t>(recOffset) +
@@ -1278,37 +1314,45 @@ std::vector<Peak>& CAMIO::GetPeaks() {
         uint16_t numRec = ReadUInt16(*readData, pos + 0x1E);
         uint16_t headSize = ReadUInt16(*readData, pos + 0x10);
 
-        // Records must advance through the data; a zero record size with multiple records would
-        //  re-read the same bytes up to 65535 times (per block), letting a tiny file create a
-        //  huge number of objects.
-        if( (recSize == 0) && (numRec > 1) )
-          throw std::runtime_error( "Invalid CAM block: zero record size with multiple records" );
+        // The number of bytes read from each peak record, after its first byte
+        const size_t maxOffset = std::max({
+            static_cast<size_t>(PeakParameterLocation::Energy) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::Centroid) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::CentroidUncertainty) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::Continuum) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::CriticalLevel) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::Area) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::AreaUncertainty) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::CountRate) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::CountRateUncertainty) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::FullWidthAtHalfMaximum) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::LowTail) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::LeftChannel) + size_t(4),
+            static_cast<size_t>(PeakParameterLocation::Width) + size_t(2)
+        });
+
+        // A record size smaller than the fields that define a peak (e.g., 0 or 1) would re-read the
+        //  same bytes up to 65535 times (per block), letting a tiny file create a huge number of
+        //  objects.  Genie files have 214 to 248 byte records; shorter ones, that only lack the later
+        //  fields (e.g., the critical level), are still read.
+        const size_t minRecSize = static_cast<size_t>(PeakParameterLocation::AreaUncertainty) + size_t(4) + size_t(1);
+        if( (recSize < minRecSize) && (numRec > 1) )
+          throw std::runtime_error( "Invalid CAM block: peak record size smaller than a peak" );
 
         for (size_t i = 0; i < numRec; i++) {
             // Check for potential overflow in i * recSize calculation
             if( (recSize > 0) && (i > (std::numeric_limits<size_t>::max() / recSize)) )
               throw std::out_of_range( "GetPeaks: record index * recSize would overflow" );
 
+            // Sanity limit, as several directory entries can re-read the same data.
+            if( filePeaks.size() >= 0xFFFF )
+              throw std::runtime_error( "GetPeaks: too many peaks" );
+
             // Use explicit size_t casts to avoid uint16_t overflow in offset calculation
             const size_t loc = pos + static_cast<size_t>(headSize) + static_cast<size_t>(recOffset) + 0x01 +
                                (i * static_cast<size_t>(recSize));
 
             // Validate we can read the entire peak record
-            const size_t maxOffset = std::max({
-                static_cast<size_t>(PeakParameterLocation::Energy) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::Centroid) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::CentroidUncertainty) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::Continuum) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::CriticalLevel) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::Area) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::AreaUncertainty) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::CountRate) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::CountRateUncertainty) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::FullWidthAtHalfMaximum) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::LowTail) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::LeftChannel) + size_t(4),
-                static_cast<size_t>(PeakParameterLocation::Width) + size_t(2)
-            });
             validate_bounds( *readData, loc, maxOffset, "GetPeaks: reading peak record" );
 
             Peak peak{};
@@ -1324,7 +1368,7 @@ std::vector<Peak>& CAMIO::GetPeaks() {
             peak.FullWidthAtHalfMaximum = convert_from_CAM_float(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::FullWidthAtHalfMaximum));
             peak.LowTail = convert_from_CAM_float(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::LowTail));
             peak.LeftChannel = ReadUInt32(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::LeftChannel));
-            peak.RightChannel = peak.LeftChannel + ReadUInt16(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::Width)) - 1;
+            peak.RightChannel = peak_right_channel( peak.LeftChannel, ReadUInt16(*readData, loc + static_cast<uint32_t>(PeakParameterLocation::Width)) );
 
             filePeaks.push_back(peak);
         }
@@ -1600,7 +1644,8 @@ std::vector<float>& CAMIO::GetShapeCalibration() {
     }
 
 
-    fileShapeCal.resize(4);
+    // Filled locally, so a block that fails to read doesnt leave a partial result cached
+    std::vector<float> shapeCal( 4, 0.0f );
 
     for (auto& it = range.first; it != range.second; ++it) {
         size_t pos = it->second;
@@ -1620,25 +1665,27 @@ std::vector<float>& CAMIO::GetShapeCalibration() {
 
         // Validate bounds before reading calibration coefficients
         const size_t calibStart = pos + shapeCalOffset;
-        const size_t calibSize = fileShapeCal.size() * 4;
+        const size_t calibSize = shapeCal.size() * 4;
         validate_bounds( *readData, calibStart, calibSize, "GetShapeCalibration: reading coefficients" );
 
         // Only update if we find non-zero calibration (first block with data wins)
         bool allZeros = true;
-        std::vector<float> tempCal(fileShapeCal.size());
+        std::vector<float> tempCal(shapeCal.size());
         for (size_t i = 0; i < tempCal.size(); i++) {
             tempCal[i] = convert_from_CAM_float(*readData, pos + shapeCalOffset + i * 4);
             if (tempCal[i] != 0.0f)
                 allZeros = false;
         }
         
-        // Only use this block's calibration if it has non-zero values
-        // (prevents later empty blocks from overwriting valid calibration)
+        // Only use this block's calibration if it has non-zero values, and stop at the first
+        //  such block (like `GetLiveTime()` etc), so later blocks cant overwrite it.
         if (!allZeros) {
-            fileShapeCal = std::move(tempCal);
+            shapeCal = std::move(tempCal);
+            break;
         }
     }
 
+    fileShapeCal = std::move(shapeCal);
     return fileShapeCal;
 }
 
@@ -1652,7 +1699,8 @@ std::vector<float>& CAMIO::GetEnergyCalibration() {
         throw std::runtime_error("There is no calibration data in the loaded file");
     }
 
-    fileEneCal.resize(max_energy_cal_coefs);
+    // Filled locally, so a block that fails to read doesnt leave a partial result cached
+    std::vector<float> eneCal( max_energy_cal_coefs, 0.0f );
 
     for (auto& it = range.first; it != range.second; ++it) {
         size_t pos = it->second;
@@ -1668,25 +1716,27 @@ std::vector<float>& CAMIO::GetEnergyCalibration() {
         // Validate we can read all energy calibration coefficients (4 floats = 16 bytes)
         // eCalOffset is partially file-controlled via ReadUInt16
         const size_t calibStart = pos + eCalOffset;
-        const size_t calibSize = fileEneCal.size() * 4;
+        const size_t calibSize = eneCal.size() * 4;
         validate_bounds( *readData, calibStart, calibSize, "GetEnergyCalibration: reading calibration coefficients" );
 
         // Only update if we find non-zero calibration (first block with data wins)
         bool allZeros = true;
-        std::vector<float> tempCal(fileEneCal.size());
+        std::vector<float> tempCal(eneCal.size());
         for (size_t i = 0; i < tempCal.size(); i++) {
             tempCal[i] = convert_from_CAM_float(*readData, pos + eCalOffset + i * 4);
             if (tempCal[i] != 0.0f)
                 allZeros = false;
         }
         
-        // Only use this block's calibration if it has non-zero values
-        // (prevents later empty blocks from overwriting valid calibration)
+        // Only use this block's calibration if it has non-zero values, and stop at the first
+        //  such block (like `GetLiveTime()` etc), so later blocks cant overwrite it.
         if (!allZeros) {
-            fileEneCal = std::move(tempCal);
+            eneCal = std::move(tempCal);
+            break;
         }
     }
 
+    fileEneCal = std::move(eneCal);
     return fileEneCal;
 }
 
@@ -1994,14 +2044,15 @@ void CAMIO::AddLine(const Line& line)
     // Generate the line bytes
     auto lineBytes = GenerateLine(line);
 
-    // Find insertion point using binary search
+    // Find insertion point using binary search; keep it as an index, since inserting invalidates `it`
     auto it = std::lower_bound(lines.begin(), lines.end(), lineBytes,
                               LineComparer());
-    lines.insert(it, lineBytes);
+    const size_t insertIndex = static_cast<size_t>( std::distance(lines.begin(), it) );
+    lines.insert(lines.begin() + insertIndex, lineBytes);
 
     // If the nuclide already exists, add lines to it
     if (!nucs.empty() && static_cast<size_t>(nucNo) < nucs.size()) {
-        std::vector<uint8_t> lineIndex = {static_cast<uint8_t>(std::distance(lines.begin(), it))};
+        std::vector<uint8_t> lineIndex = {static_cast<uint8_t>(insertIndex)};
         nucs[nucNo] = AddLinesToNuclide(nucs[nucNo], lineIndex);
     }
 }
@@ -3762,7 +3813,10 @@ void CAMInputOutput::CAMIO::AssignKeyLines()
         if( already_assigned )
           continue;
 
-        size_t largestScoreIndex = 0, lastIndex = 0, numNucs = 0;
+        // `lines` holds every nuclide's lines, so start from "none of this nuclide's lines", rather
+        //  than index 0, which would mark another nuclide's line as this nuclide's key line.
+        const size_t noLine = lines.size();
+        size_t largestScoreIndex = noLine, lastIndex = noLine, numNucs = 0;
         float keySocore = 0., energy = 0.;
         // Find all the lines for that nuclide and keep track of the largest abundance
         for (size_t l = 0; l < lines.size(); l++)
@@ -3791,11 +3845,16 @@ void CAMInputOutput::CAMIO::AssignKeyLines()
             float lowerE = convert_from_CAM_float(lines[largestScoreIndex - 1], LineParameterLocation::Energy);
             float higherE = convert_from_CAM_float(lines[largestScoreIndex + 1], LineParameterLocation::Energy);
             float scoreE = convert_from_CAM_float(lines[largestScoreIndex], LineParameterLocation::Energy);
-            if (lowerE >= (scoreE - key_line_intf_limit) || higherE <= (scoreE + key_line_intf_limit))
+            // Roll back to the previous best line, if this nuclide has one; otherwise keep this one.
+            if ((lastIndex != noLine) && (lowerE >= (scoreE - key_line_intf_limit) || higherE <= (scoreE + key_line_intf_limit)))
             {
                 largestScoreIndex = lastIndex;
             }
         }
+
+        // None of this nuclide's lines scored above zero, so there is no line to mark.
+        if (largestScoreIndex == noLine)
+            continue;
 
         // Set the key line 
         lines[largestScoreIndex][LineParameterLocation::IsKeyLine] = 0x04;

@@ -143,8 +143,24 @@ bool SpecFile::load_txt_or_csv_file( const std::string &filename )
     {// Begin check if UTF-8 string
       const size_t start_offset = (is_utf8 ? 3 : 0);
       const char *start_str = (const char *)first_bytes + start_offset;
-      const size_t start_str_len = sizeof(first_bytes) - start_offset - 1; //minus 1 for null-term
-      
+      size_t start_str_len = sizeof(first_bytes) - start_offset - 1; //minus 1 for null-term
+
+      // The window may end part way through a multi-byte character; leave that partial
+      //  character out of the check, so valid files aren't rejected.
+      for( size_t i = 1; (i <= 3) && (i <= start_str_len); ++i )
+      {
+        const uint8_t c = static_cast<uint8_t>( start_str[start_str_len - i] );
+        if( (c & 0xC0) == 0x80 )
+          continue; //continuation byte; keep looking for the lead byte
+
+        const size_t seq_len = ((c & 0xE0) == 0xC0) ? 2
+                               : ((c & 0xF0) == 0xE0) ? 3
+                               : ((c & 0xF8) == 0xF0) ? 4 : 0;
+        if( seq_len > i )
+          start_str_len -= i;
+        break;
+      }//for( check last few bytes for a truncated multi-byte character )
+
       if( !valid_utf8( start_str, start_str_len ) )
         return false;
     }// End check if valid UTF-8 string
@@ -635,7 +651,7 @@ bool SpecFile::load_from_D3S_raw( std::istream &input )
       if( parse_float( neut_counts_str.c_str(), neut_counts_str.size(), neutron_counts) )
       {
         m->contained_neutron_ = true;
-        m->neutron_counts_sum_ = 0.0f;
+        m->neutron_counts_sum_ = neutron_counts;
         m->neutron_counts_.push_back( neutron_counts );
       }
       
@@ -2036,9 +2052,11 @@ bool SpecFile::load_from_radassist_csv( std::istream &input )
       // e.g., "Start Time,,UTC1423665601, 02/11/2015,09:40:01", where the last two fields are local
       //  time.  SpecUtils uses local time, so we'll use the local time-of-day to find the UTC
       //  offset, which avoids having to know the date format (MM/DD/YYYY vs DD/MM/YYYY).
+      // Epochs past year 9999 are garbage, and could overflow when converted to microseconds.
       long long epoch = 0;
       if( (fields.size() < 3) || !SpecUtils::istarts_with( fields[2], "UTC" )
-          || !(stringstream( fields[2].substr(3) ) >> epoch) || (epoch <= 0) )
+          || !(stringstream( fields[2].substr(3) ) >> epoch) || (epoch <= 0)
+          || (epoch > 253402300799LL) )
         return time_point_t{};
       
       int hour = -1, minute = -1, second = -1;

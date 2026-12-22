@@ -56,6 +56,9 @@ namespace SpecUtils
   
 bool SpecFile::load_amptek_file( const std::string &filename )
 {
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
+  reset();
+  
 #ifdef _WIN32
   ifstream input( convert_from_utf8_to_utf16(filename).c_str(), ios_base::binary|ios_base::in );
 #else
@@ -76,6 +79,9 @@ bool SpecFile::load_amptek_file( const std::string &filename )
   
 bool SpecFile::load_from_amptek_mca( std::istream &input )
 {
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
+  reset();
+
   if( !input.good() )
     return false;
   
@@ -86,7 +92,11 @@ bool SpecFile::load_from_amptek_mca( std::istream &input )
   firstline[17] = '\0';
   
   if( strcmp(firstline, "<<PMCA SPECTRUM>>") != 0 )
+  {
+    input.clear();
+    input.seekg( orig_pos, ios::beg );
     return false;
+  }
   
   input.seekg( 0, ios::end );
   const istream::pos_type eof_pos = input.tellg();

@@ -1,8 +1,10 @@
 package gov.sandia.specutils;
 
 /**
- * Detected or inferred detection system. Ordinal order MUST match the C
- * enum {@code SpecUtils_DetectorType} in {@code SpecUtils_c.h}.
+ * Detected or inferred detection system.
+ * Each constant corresponds, by name, to an enumerator of the C enum
+ * {@code SpecUtils_DetectorType} in {@code SpecUtils_c.h}; values are looked up from the native
+ * library, so the order here does not need to match the C enum.
  */
 public enum DetectorType {
     Exploranium,

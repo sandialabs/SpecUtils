@@ -207,22 +207,31 @@ void compress_to_counted_zeros( const std::vector<float> &input, std::vector<flo
   
 double conventional_lat_or_long_str_to_flt( std::string input )
 {
-  input.erase( std::remove_if(input.begin(), input.end(), [](char c) -> bool {
-    return !(std::isalnum(static_cast<unsigned char>(c)) || c==' ');
-  } ), input.end() );
+  // Turn the degree/minute/second symbols (and any other punctuation) into spaces, but keep the
+  //  decimal point, so "25°47\"17.820' N" becomes "25 47 17.820 N".
+  for( size_t i = 0; i < input.size(); ++i )
+  {
+    if( !std::isalnum(static_cast<unsigned char>(input[i])) && (input[i] != '.') )
+      input[i] = ' ';
+  }
   
   trim( input );
   
   char dir;
-  float degress, minutes, seconds;
-  const size_t npar = sscanf( input.c_str(),"%f %f %f %c",
-                             &degress, &minutes, &seconds, &dir );
+  double degress, minutes, seconds;
+  const int npar = sscanf( input.c_str(), "%lf %lf %lf %c",
+                          &degress, &minutes, &seconds, &dir );
   
   if( npar == 4 )
   {
-    const double sign = ((dir=='N'||dir=='E') ? 1.0 : -1.0);
-    return sign * (degress + (minutes/60.0) + (seconds/3600.0));
-  }
+    const double value = degress + (minutes/60.0) + (seconds/3600.0);
+    switch( std::toupper( static_cast<unsigned char>(dir) ) )
+    {
+      case 'N': case 'E': return value;
+      case 'S': case 'W': return -value;
+      default: break;
+    }
+  }//if( npar == 4 )
   
   return -999.9;
 };//conventional_lat_or_long_str_to_flt(...)

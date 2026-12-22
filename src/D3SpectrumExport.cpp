@@ -991,10 +991,16 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
     ostr << std::setprecision(std::numeric_limits<float>::digits10 + 1);
     
     const SpecUtils::EnergyCalType caltype = meas.energy_calibration_model();
+
+    // The FRF 5th (low-energy) term has no polynomial equivalent, so send channel energies instead
+    const std::vector<float> &orig_coefs = meas.calibration_coeffs();
+    const bool frf_low_e_term = (caltype == SpecUtils::EnergyCalType::FullRangeFraction)
+                                && (orig_coefs.size() > 4) && (orig_coefs[4] != 0.0f);
+
     if( (caltype == SpecUtils::EnergyCalType::Polynomial
          || caltype == SpecUtils::EnergyCalType::FullRangeFraction
          || caltype == SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial )
-       && meas.deviation_pairs().empty() )
+       && meas.deviation_pairs().empty() && !frf_low_e_term )
     {
       std::vector<float> calcoefs = meas.calibration_coeffs();
       if( caltype == SpecUtils::EnergyCalType::FullRangeFraction )
@@ -1072,10 +1078,16 @@ D3SpectrumChartOptions::D3SpectrumChartOptions()
     ostr << std::setprecision(std::numeric_limits<float>::digits10 + 1);
 
     const SpecUtils::EnergyCalType caltype = meas.energy_calibration_model();
+
+    // The FRF 5th (low-energy) term has no polynomial equivalent, so send channel energies instead
+    const std::vector<float> &orig_coefs = meas.calibration_coeffs();
+    const bool frf_low_e_term = (caltype == SpecUtils::EnergyCalType::FullRangeFraction)
+                                && (orig_coefs.size() > 4) && (orig_coefs[4] != 0.0f);
+
     if( (caltype == SpecUtils::EnergyCalType::Polynomial
          || caltype == SpecUtils::EnergyCalType::FullRangeFraction
          || caltype == SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial )
-       && meas.deviation_pairs().empty() )
+       && meas.deviation_pairs().empty() && !frf_low_e_term )
     {
       std::vector<float> calcoefs = meas.calibration_coeffs();
       if( caltype == SpecUtils::EnergyCalType::FullRangeFraction )

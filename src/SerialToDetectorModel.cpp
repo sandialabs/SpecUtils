@@ -350,10 +350,32 @@ namespace SerialToDetectorModel
        || SpecUtils::iequals_ascii( instrument_id, "DetectiveX" ))
       return DetectorModel::DetectiveX;
     
-    if( SpecUtils::icontains( instrument_id, "100" ) )
+    // Look for a model number like "EX100", "EX-100", or "DX100T", but not digits that are part of
+    //  a longer number, like a serial number (e.g., "S1002", or "120200612").  The exception is directly
+    //  after "EX" or "DX", since a serial number may directly follow the model, as SPC file parsing
+    //  removes hyphens (e.g., "EX-100-4123" is passed in as "EX1004123").
+    const auto has_model_number = [&instrument_id]( const string &num ) -> bool {
+      for( size_t pos = instrument_id.find( num ); pos != string::npos;
+          pos = instrument_id.find( num, pos + 1 ) )
+      {
+        const size_t end_pos = pos + num.size();
+        const bool digit_before = (pos > 0)
+                       && isdigit( static_cast<unsigned char>(instrument_id[pos - 1]) );
+        const bool digit_after = (end_pos < instrument_id.size())
+                       && isdigit( static_cast<unsigned char>(instrument_id[end_pos]) );
+        const bool after_ex_dx = (pos > 1)
+                       && (SpecUtils::iequals_ascii( instrument_id.substr(pos - 2, 2), "EX" )
+                           || SpecUtils::iequals_ascii( instrument_id.substr(pos - 2, 2), "DX" ));
+        if( after_ex_dx || (!digit_before && !digit_after) )
+          return true;
+      }
+      return false;
+    };//has_model_number lambda
+    
+    if( has_model_number( "100" ) )
       return DetectorModel::DetectiveEx100;
     
-    if( SpecUtils::icontains( instrument_id, "200" ) )
+    if( has_model_number( "200" ) )
       return DetectorModel::Detective200;
     
     const auto serials = candidate_serial_nums_from_str( instrument_id );

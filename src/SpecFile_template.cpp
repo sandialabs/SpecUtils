@@ -168,12 +168,17 @@ namespace SpecUtils
 			char buffer[256];
 			std::string format = args.at(0)->get<string>();
 
-			// Convert passed in value (reverse of mktime above in template variables, assume local time) to a time_tm for formatting
+			// Convert passed in value to a time_tm for formatting; start_time_raw comes from
+			//  system_clock::to_time_t, which treats SpecUtils' time-zone-less times as UTC, so use gmtime
+			//  (not localtime) so the file's time is rendered without a shift by the host's UTC offset.
 			time_t value = args.at(1)->get<time_t>();
-			std::tm* time_tm = localtime(&value);
-			strftime(buffer, sizeof(buffer), format.c_str(), time_tm);
+			const std::tm* time_tm = gmtime(&value);
+			if (!time_tm)
+				throw std::runtime_error("format_time: could not convert time value");
 
-			return std::string(buffer);
+			const size_t len = strftime(buffer, sizeof(buffer), format.c_str(), time_tm);
+
+			return std::string(buffer, len);
 			});
 
 		// Convert a value in seconds to the N42 format PT<minutes>M<seconds>S
@@ -220,7 +225,9 @@ namespace SpecUtils
 			vector<float> a = args.at(0)->get<std::vector<float>>();
 			vector<float> b = args.at(1)->get<std::vector<float>>();
 
-			assert(a.size() == b.size());
+			if (a.size() != b.size())
+				throw std::runtime_error("sum_arrays: arrays have different lengths ("
+					+ std::to_string(a.size()) + " vs " + std::to_string(b.size()) + ")");
 
 			std::vector<float> result;
 			result.reserve(a.size());
@@ -268,6 +275,10 @@ namespace SpecUtils
 		env.add_callback("modulus", 2, [](Arguments& args) {
 			int value1 = args.at(0)->get<int>();
 			int value2 = args.at(1)->get<int>();
+			if (value2 == 0)
+				throw std::runtime_error("modulus: divide by zero");
+			if (value2 == -1)
+				return 0; // INT_MIN % -1 overflows
 			return value1 % value2;
 			});
 
@@ -279,7 +290,11 @@ namespace SpecUtils
 
 			// return a random number between [value1,value2] (inclusive)
 			// From stdlib notes, this is NOT a true uniform distribution!
-			return rand() % (value2 - value1 + 1) + value1;
+			// (Range computed in 64 bits, so it cant overflow, or be zero when value2 == value1 - 1)
+			const long long range = static_cast<long long>(value2) - value1 + 1;
+			if (range == 0)
+				throw std::runtime_error("rand: empty range");
+			return static_cast<int>(rand() % range + value1);
 			});
 
 
@@ -367,7 +382,8 @@ namespace SpecUtils
 					// Samples are in order already so add them sequentially
 					organized[rowCounter].push_back(element);
 
-					if (sampleCounter % numDataPoints == (numDataPoints - 1))
+					// (numDataPoints is zero if there are fewer matching records than samples, or no samples)
+					if (numDataPoints && (sampleCounter % numDataPoints == (numDataPoints - 1)))
 					{
 						rowCounter++;
 					}
@@ -375,7 +391,7 @@ namespace SpecUtils
 				else 
 				{
 					// Each sample is duplicated before moving on to the next, so reorder things here
-					organized[sampleCounter % nSamples].push_back(element);
+					organized[nSamples ? (sampleCounter % nSamples) : sampleCounter].push_back(element);
 				}
 
 				sampleCounter++;

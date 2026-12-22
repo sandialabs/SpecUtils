@@ -54,6 +54,41 @@ namespace
     return !(std::isalnum(static_cast<unsigned char>(c)) || c==' ');
   }
   
+  /** Like not_alpha_numeric, but keeps '.' so decimal values (e.g., seconds of a lat/lon) survive. */
+  bool not_alpha_numeric_or_period( char c )
+  {
+    return (c != '.') && not_alpha_numeric( c );
+  }
+  
+  /** Removes the NULs that may directly follow a report-block heading (ex., "Found Nuclides\0Cs137"),
+   then truncates at the NUL that ends the block, so later report lines arent taken as part of it.
+   */
+  void truncate_at_block_nul( std::string &block )
+  {
+    const size_t start = block.find_first_not_of( '\0' );
+    if( start == std::string::npos )
+    {
+      block.clear();
+      return;
+    }
+    
+    const size_t end = block.find( '\0', start );
+    block = block.substr( start, (end == std::string::npos) ? std::string::npos : (end - start) );
+  }
+  
+  /** Returns true if the (trimmed) line starts with a number, including a leading sign or decimal
+   point (e.g., "-5", "+3", ".5", "-.5"), so it can be a line of channel counts.
+   */
+  bool starts_with_number( const std::string &line )
+  {
+    size_t pos = 0;
+    if( (pos < line.size()) && ((line[pos] == '-') || (line[pos] == '+')) )
+      ++pos;
+    if( (pos < line.size()) && (line[pos] == '.') )
+      ++pos;
+    return (pos < line.size()) && (line[pos] >= '0') && (line[pos] <= '9');
+  }
+  
   /* IAEA block labels that represent items to put into the remarks_ variable of
    SpecFile.
    */
@@ -608,8 +643,9 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
         const string::size_type pos = line.find( '/' );
         if( pos != string::npos )
         {
+          // Keep '.' so decimal seconds (ex., "19.3 N") reach the parser intact
           for( size_t i = 0; i < line.size(); ++i )
-            if( !isalnum(static_cast<unsigned char>(line[i])) )
+            if( !isalnum(static_cast<unsigned char>(line[i])) && (line[i] != '.') )
               line[i] = ' ';
           
           const string latstr = trim_copy( line.substr(0,pos) );
@@ -727,7 +763,7 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
           result.remark_ = "Strength " + strengthline;
         
         analysis->results_.push_back( result );
-      }else if( line.length() && isdigit(static_cast<unsigned char>(line[0])) && ((linenum - nnotrecognized) > 1)  )
+      }else if( starts_with_number(line) && ((linenum - nnotrecognized) > 1)  )
       {
         if( channel_counts && !channel_counts->empty() )
         {
@@ -737,6 +773,7 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
         }//if( we have already seend some channel_counts )
         
         input.seekg( sol_pos, ios::beg );
+        istream::pos_type line_pos = sol_pos; //start of the line being read, so a non-numeric line can be put back
         while( SpecUtils::safe_get_line( input, line, 64*1024*16 ) ) //max 64k channels, 16 characters per float
         {
           trim(line);
@@ -748,24 +785,27 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
             //  can still try to enforce Length==channel_counts->size() at the end
             if( !input.eof() )
             {
-              istream::pos_type pos;
-              do
+              istream::pos_type pos = input.tellg();
+              while( SpecUtils::safe_get_line( input, line, 64*1024 ) )
               {
-                pos = input.tellg();
                 trim( line );
-                if(!line.empty() && (line[0]<'0' || line[0]>'9') )
+                if( !line.empty() && !starts_with_number(line) )
                 {
-                  input.seekg( pos, ios::beg );
+                  input.seekg( pos, ios::beg ); //put the non-numeric line back for the outer loop
                   break;
                 }
-              }while( SpecUtils::safe_get_line( input, line, 64*1024 ) );
+                pos = input.tellg();
+              }//while( SpecUtils::safe_get_line( input, line, 64*1024 ) )
             }//if( not at the end of the file )
 
             break;
           }//if( we hit an empty line, and weve read the expected number of channels )
 
-          if(!line.empty() && (line[0]<'0' || line[0]>'9') )
+          if( !line.empty() && !starts_with_number(line) )
+          {
+            input.seekg( line_pos, ios::beg ); //put the non-numeric line back for the outer loop
             break;
+          }
 
           vector<float> linefloats;
           SpecUtils::split_to_floats( line.c_str(), line.length(), linefloats );
@@ -789,6 +829,12 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
           assert( channel_counts );
           if( channel_counts->size() > (64*1024 + 1) )
             throw runtime_error( "Exceeded max of 64k channels for IAEA SPC file" );
+          
+          // A line starting with a digit is always channel data, so only note where other lines
+          //  start (so a non-numeric one can be put back); tellg() is slow, so not done every line.
+          const istream::int_type next_char = input.peek();
+          if( (next_char != istream::traits_type::eof()) && ((next_char < '0') || (next_char > '9')) )
+            line_pos = input.tellg();
         }//while( SpecUtils::safe_get_line( input, line, 64*1024 ) )
         
         if( (Length > 1) && channel_counts && (size_t(Length) != channel_counts->size()) )
@@ -1742,25 +1788,35 @@ bool SpecFile::write_binary_spc( std::ostream &output,
     
     if( summed->has_gps_info() )
     {
+      // Degrees/minutes/seconds of the magnitude; the sign is conveyed by the N/S or E/W suffix
+      const auto to_dms = []( const double coord, int &degrees, int &minutes, int &seconds ){
+        double val = fabs( coord );
+        degrees = static_cast<int>( floor( val ) );
+        val = 60.0*(val - degrees);
+        minutes = static_cast<int>( floor( val ) );
+        val = 60.0*(val - minutes);
+        seconds = static_cast<int>( floor( val + 0.5 ) );
+        if( seconds >= 60 )
+        {
+          seconds -= 60;
+          minutes += 1;
+        }
+        if( minutes >= 60 )
+        {
+          minutes -= 60;
+          degrees += 1;
+        }
+      };//to_dms lambda
+      
       int degrees, minutes, seconds;
-      double val = summed->latitude();
-      degrees = static_cast<int>( floor( fabs(val) ) );
-      val = 60.0*(val - degrees);
-      minutes = static_cast<int>( floor( val ) );
-      val = 60.0*(val - minutes);
-      seconds = static_cast<int>( floor( val + 0.5 ) );
+      to_dms( summed->latitude(), degrees, minutes, seconds );
       
       char buffer[128] = { '\0' };
       snprintf( buffer, sizeof(buffer)-1, "Latitude %d %d %d %s\n",
                degrees, minutes, seconds, (summed->latitude()>0 ? "N" : "S") );
       information += buffer;
       
-      val = summed->longitude();
-      degrees = static_cast<int>( floor( fabs(val) ) );
-      val = 60.0*(val - degrees);
-      minutes = static_cast<int>( floor( val ) );
-      val = 60.0*(val - minutes);
-      seconds = static_cast<int>( floor( val + 0.5 ) );
+      to_dms( summed->longitude(), degrees, minutes, seconds );
       
       snprintf( buffer, sizeof(buffer)-1, "Longitude %d %d %d %s\n",
                degrees, minutes, seconds, (summed->longitude()>0 ? "E" : "W") );
@@ -1790,8 +1846,10 @@ bool SpecFile::write_binary_spc( std::ostream &output,
       information += string("\0",1);
     }//if( nuclide_types.empty() && !nuclides.empty() )
     
-    if( information.size() >= 2048 )
-      information.resize( 2047 );
+    // The report has 16 records (2048 bytes) before the spectrum (wSPCTRP), which must hold the
+    //  4 bytes of ntxtbytes and sourcecode, plus the text and its terminating NUL.
+    if( information.size() > 2043 )
+      information.resize( 2043 );
     
     const uint16_t ntxtbytes = static_cast<uint16_t>( information.size() + 1 );
     const uint16_t sourcecode = 0;  //I dont actually know what this is for
@@ -2513,7 +2571,7 @@ bool SpecFile::load_from_binary_spc( std::istream &input )
             while( (enditer!=data.end()) && (*enditer)!='\n' )
               ++enditer;
             latitudeStr.insert(latitudeStr.end(), positer, enditer );
-            latitudeStr.erase( std::remove_if(latitudeStr.begin(), latitudeStr.end(), not_alpha_numeric), latitudeStr.end());
+            latitudeStr.erase( std::remove_if(latitudeStr.begin(), latitudeStr.end(), not_alpha_numeric_or_period), latitudeStr.end());
           }//if( there is latitude info )
           
           term = "Longitude";
@@ -2528,7 +2586,7 @@ bool SpecFile::load_from_binary_spc( std::istream &input )
             while( (enditer!=data.end()) && (*enditer)!='\n' )
               ++enditer;
             longitudeStr.insert(longitudeStr.end(), positer, enditer );
-            longitudeStr.erase(std::remove_if(longitudeStr.begin(), longitudeStr.end(), not_alpha_numeric), longitudeStr.end());
+            longitudeStr.erase(std::remove_if(longitudeStr.begin(), longitudeStr.end(), not_alpha_numeric_or_period), longitudeStr.end());
           }//if( there is longitude info )
           
           
@@ -2566,6 +2624,7 @@ bool SpecFile::load_from_binary_spc( std::istream &input )
             
             
             string found_nucs_str( nucpos+found_term.size(), suspectpos );
+            truncate_at_block_nul( found_nucs_str );
             vector<string> found_nucs, suspect_nucs;
             split( found_nucs, found_nucs_str, "\t,\n\r\0");
             
@@ -2595,9 +2654,7 @@ bool SpecFile::load_from_binary_spc( std::istream &input )
             if( suspectpos != data.end() )
             {
               string suspect_nucs_str = string( suspectpos+suspect_term.size(), linesiter );
-              string::size_type endpos = suspect_nucs_str.find_first_of("\0");
-              if( endpos != string::npos )
-                suspect_nucs_str = suspect_nucs_str.substr(0,endpos);
+              truncate_at_block_nul( suspect_nucs_str );
               
               split( suspect_nucs, suspect_nucs_str, "\t,\n\r\0" );
               for( string &nuc : suspect_nucs )

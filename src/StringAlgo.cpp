@@ -162,14 +162,15 @@ namespace
 
 #if( SpecUtils_USE_FROM_CHARS || SpecUtils_USE_FAST_FLOAT )
   /** Returns if the character at `pos` should be skipped when looking for the next number, for the
-   `from_chars` based list parsing: either one of the delimiters " \t\n\r,", or a '+' that begins a
-   number (which `from_chars` doesnt accept), i.e., a '+' followed by a digit or decimal point.
+   `from_chars` based list parsing: either whitespace or a comma (the delimiters boost::spirit
+   skips), or a '+' that begins a number (which `from_chars` doesnt accept), i.e., a '+' followed
+   by a digit or decimal point.
    */
   inline bool skip_before_number( const char * const pos, const char * const end )
   {
     switch( *pos )
     {
-      case ' ': case '\t': case '\n': case '\r': case ',':
+      case ' ': case '\t': case '\n': case '\r': case '\v': case '\f': case ',':
         return true;
       case '+':
         return ((pos + 1) < end)
@@ -1291,16 +1292,11 @@ namespace SpecUtils
       
       results.push_back( result );
       
-      start = status.ptr + 1;
-      if( start >= end )
-        return true;
-
-      // For most of input `start` will be the character of the next number, but we need to test for this
-      if (((*start) < '0') || ((*start) > '9'))
-      {
-        while( (start < end) && skip_before_number(start, end) )
-          ++start;
-      }//if (((*start) < '0') || ((*start) > '9'))
+      // Skip delimiters after the number; any other character must begin the next number (e.g., a
+      //  '-'), or `from_chars` will fail on it, the same as the boost::spirit implementation.
+      start = status.ptr;
+      while( (start < end) && skip_before_number(start, end) )
+        ++start;
     }//while( start < end )
 
     return true;
@@ -1439,16 +1435,11 @@ namespace SpecUtils
          return false;
        }
      
-       start = ptr + 1;
-       if (start >= end)
-         return true;
-
-       // For most of input `start` will be the character of the next number, but we need to test for this
-       if (((*start) < '0') || ((*start) > '9'))
-       {
-         while( (start < end) && skip_before_number(start, end) )
-           ++start;
-       }//if (((*start) < '0') || ((*start) > '9'))
+       // Skip delimiters after the number; any other character must begin the next number (e.g., a
+       //  '-'), or `from_chars` will fail on it, the same as the boost::spirit implementation.
+       start = ptr;
+       while( (start < end) && skip_before_number(start, end) )
+         ++start;
      }//while( start < end )
      
      return true;
@@ -2000,7 +1991,11 @@ std::wstring convert_from_utf8_to_utf16( const std::string &input )
     char buffer[256] = { '\0' };
     if( use_scientific )
     {
-      snprintf( buffer, sizeof(buffer), ("%." + to_string(precision) + "E").c_str(), val );
+      // Print up to two digits past the one we round on (like the fixed branch below), so we dont
+      //  round an already-rounded value (e.g., 3.7451 -> "3.75" -> "3.8"), but not past the 15th
+      //  significant digit (DBL_DIG), as the tie-check in `round_at_pos` ignores those.
+      const size_t nsig = (std::max)( precision + 1, (std::min)( precision + 3, size_t(15) ) );
+      snprintf( buffer, sizeof(buffer), ("%." + to_string(nsig - 1) + "E").c_str(), val );
     }else
     {
       // We add 1 to precision to avoid double-rounding that leads to errors (I think 1 is
@@ -2042,12 +2037,24 @@ std::wstring convert_from_utf8_to_utf16( const std::string &input )
       
       assert( (input[pos] >= '0') && (input[pos] <= '9') );
       
+      // It's only a tie if the two digits after the '5' are zero, otherwise we round up.  Digits
+      //  further out, or past the 15th significant one (DBL_DIG), may just be float or binary
+      //  noise of a decimal value that is a tie, so are not considered.
+      bool is_tie = (input[pos] == '5');
+      for( size_t i = 0, nsig = 0; is_tie && (i <= (pos + 2)) && (i < input.size()) && (nsig < 15); ++i )
+      {
+        if( (input[i] < '0') || (input[i] > '9') || (!nsig && (input[i] == '0')) )
+          continue; //skip '-', '.', and leading zeros
+        ++nsig;
+        is_tie = ((i <= pos) || (input[i] == '0'));
+      }
+      
       for( size_t i = pos + 1; i < input.size(); ++i )
       input[i] = '0';
       
       // We'll attempt to do some rounding - man, is this horrible
       bool no_round = (input[pos] < '5');
-      if( input[pos] == '5' )
+      if( is_tie )
       {
         // round to nearest and ties to even
         char prevchar = '\0';
@@ -2239,12 +2246,13 @@ std::wstring convert_from_utf8_to_utf16( const std::string &input )
     {
       const int thisval = *iter;
       
-      if( (thisval > (previous+1)) )
+      // Compare using 64-bit ints, so `+1` cant overflow when the set contains INT_MAX
+      if( static_cast<int64_t>(thisval) > (static_cast<int64_t>(previous) + 1) )
       {
         editVal << string(added ? "," : "");
         if( previous == firstInRange )
           editVal << previous;
-        else if( previous == (firstInRange+1) )
+        else if( static_cast<int64_t>(previous) == (static_cast<int64_t>(firstInRange) + 1) )
           editVal << firstInRange << "," << previous;
         else
           editVal << firstInRange << "-" << previous;
@@ -2259,7 +2267,7 @@ std::wstring convert_from_utf8_to_utf16( const std::string &input )
     editVal << string(added ? "," : "");
     if( previous == firstInRange )
       editVal << previous;
-    else if( previous == (firstInRange+1) )
+    else if( static_cast<int64_t>(previous) == (static_cast<int64_t>(firstInRange) + 1) )
       editVal << firstInRange << "," << previous;
     else
       editVal << firstInRange << "-" << previous;

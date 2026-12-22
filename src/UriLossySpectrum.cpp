@@ -577,6 +577,13 @@ std::vector<float> decompress_spectrum( const CompressedSpectrum &comp )
   for( size_t i = 0; i < comp.original_num_channels; ++i )
   {
     double val = inverse_anscombe( reconstructed[i] );
+
+    // Crafted coefficients can give NaN or huge values; keep within the uint32_t counts range so
+    //  the float cast (and callers rounding to uint32_t) are well-defined.
+    if( std::isnan( val ) )
+      val = 0.0;
+    val = std::min( val, 4294967295.0 );
+
     result[i] = static_cast<float>( val );
   }
 
@@ -769,6 +776,11 @@ CompressedSpectrum deserialize_compressed( const uint8_t *data, size_t len )
   if( pos + 4 > len ) throw std::runtime_error("deserialize: unexpected end");
   result.coeff_max = read_f32_le_from( data + pos );
   pos += 4;
+
+  // The encoder always writes finite values with coeff_min <= coeff_max
+  if( !std::isfinite( result.coeff_min ) || !std::isfinite( result.coeff_max )
+     || (result.coeff_min > result.coeff_max) )
+    throw std::runtime_error( "deserialize_compressed: invalid coefficient range" );
 
   // read num_coeffs
   if( pos + 2 > len ) throw std::runtime_error("deserialize: unexpected end");
@@ -1242,12 +1254,14 @@ LossyEncodeResult url_encode_spectra_lossy(
                                                                   skip_encode_options );
       assert( meta_parts.size() == 1 );
 
+      // Search for " S:" (with leading space), as the decoder does, so text fields containing
+      //  "S:" (e.g., "GPS:") are not taken as the channel data marker.
       std::string meta_text = meta_parts[0];
-      size_t s_pos = meta_text.find( "S:" );
+      size_t s_pos = meta_text.find( " S:" );
       if( s_pos != std::string::npos )
-        meta_prefixes[s] = meta_text.substr( 0, s_pos + 2 ); // includes "S:"
+        meta_prefixes[s] = meta_text.substr( 0, s_pos + 3 ); // includes " S:"
       else
-        meta_prefixes[s] = meta_text + "S:";
+        meta_prefixes[s] = meta_text + " S:";
     }
 
     // Lambda to build the combined payload for a given number of coefficients (same for all spectra)

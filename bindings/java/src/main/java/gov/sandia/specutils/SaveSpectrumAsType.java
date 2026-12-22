@@ -1,12 +1,16 @@
 package gov.sandia.specutils;
 
 /**
- * Output format when writing a SpecFile. Ordinal order MUST match the C
- * enum {@code SpecUtils_SaveSpectrumAsType} in {@code SpecUtils_c.h}.
+ * Output format when writing a SpecFile. Each constant corresponds, by name,
+ * to an enumerator of the C enum {@code SpecUtils_SaveSpectrumAsType} in
+ * {@code SpecUtils_c.h}; the values are looked up from the native library, so
+ * the order here does not need to match the C enum.
  *
  * <p>{@code HtmlD3}, {@code Template}, and {@code Uri} require the
  * corresponding CMake option at library build time; using them without the
- * feature enabled will throw {@link SpecUtilsException}.
+ * feature enabled will throw {@link SpecUtilsException}. {@code Template}
+ * also needs a template file, so can not be written with
+ * {@link SpecFile#writeToFile}, and {@code NumTypes} is not a format.
  */
 public enum SaveSpectrumAsType {
     Txt,

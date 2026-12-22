@@ -242,6 +242,17 @@ RiidAnaResult::RiidAnaResult( const Napi::CallbackInfo& info )
 : Napi::ObjectWrap<RiidAnaResult>(info)
 {
 }
+
+
+const SpecUtils::DetectorAnalysisResult *RiidAnaResult::result( const Napi::Env &env ) const
+{
+  if( m_ana && (m_index < m_ana->results_.size()) )
+    return &(m_ana->results_[m_index]);
+  
+  Napi::TypeError::New( env, "This RiidAnaResult does not refer to an analysis result; get"
+                        " RiidAnaResult objects from RiidAnalysis.results()." ).ThrowAsJavaScriptException();
+  return nullptr;
+}//RiidAnaResult::result(...)
   
 
   /* Returns String giving nuclide.
@@ -253,12 +264,10 @@ RiidAnaResult::RiidAnaResult( const Napi::CallbackInfo& info )
    */
 Napi::Value RiidAnaResult::nuclide(const Napi::CallbackInfo& info)
 {
-  assert( m_ana && (m_index < m_ana->results_.size()) );
-  
-  const auto &res = m_ana->results_[m_index];
-  if( res.nuclide_.empty() )
+  const SpecUtils::DetectorAnalysisResult * const res = result( info.Env() );
+  if( !res || res->nuclide_.empty() )
     return Napi::Value();
-  return Napi::String::New( info.Env(), res.nuclide_ );
+  return Napi::String::New( info.Env(), res->nuclide_ );
 }
 
   /* Returns String giving type of nuclide, usually somethign like "Industrial",
@@ -266,12 +275,10 @@ Napi::Value RiidAnaResult::nuclide(const Napi::CallbackInfo& info)
    */
 Napi::Value RiidAnaResult::nuclide_type(const Napi::CallbackInfo& info)
 {
-  assert( m_ana && (m_index < m_ana->results_.size()) );
-  
-  const auto &res = m_ana->results_[m_index];
-  if( res.nuclide_type_.empty() )
+  const SpecUtils::DetectorAnalysisResult * const res = result( info.Env() );
+  if( !res || res->nuclide_type_.empty() )
     return Napi::Value();
-  return Napi::String::New( info.Env(), res.nuclide_type_ );
+  return Napi::String::New( info.Env(), res->nuclide_type_ );
 }
 
   /* Returns String describing nuclide confidence.  May be a number (ex. "9"),
@@ -280,35 +287,29 @@ Napi::Value RiidAnaResult::nuclide_type(const Napi::CallbackInfo& info)
    */
 Napi::Value RiidAnaResult::id_confidence(const Napi::CallbackInfo& info)
 {
-  assert( m_ana && (m_index < m_ana->results_.size()) );
-  
-  const auto &res = m_ana->results_[m_index];
-  if( res.id_confidence_.empty() )
+  const SpecUtils::DetectorAnalysisResult * const res = result( info.Env() );
+  if( !res || res->id_confidence_.empty() )
     return Napi::Value();
-  return Napi::String::New( info.Env(), res.id_confidence_ );
+  return Napi::String::New( info.Env(), res->id_confidence_ );
 }
 
   /* Returns String giving remark.  Returns one is not provided in spectrum file. */
 Napi::Value RiidAnaResult::remark(const Napi::CallbackInfo& info)
 {
-  assert( m_ana && (m_index < m_ana->results_.size()) );
-  
-  const auto &res = m_ana->results_[m_index];
-  if( res.remark_.empty() )
+  const SpecUtils::DetectorAnalysisResult * const res = result( info.Env() );
+  if( !res || res->remark_.empty() )
     return Napi::Value();
-  return Napi::String::New( info.Env(), res.remark_ );
+  return Napi::String::New( info.Env(), res->remark_ );
 }
   
   /* Returns dose rate in micro-sievert.  Returns null if not avaialble.
    */
 Napi::Value RiidAnaResult::dose_rate(const Napi::CallbackInfo& info)
 {
-  assert( m_ana && (m_index < m_ana->results_.size()) );
-  
-  const auto &res = m_ana->results_[m_index];
-  if( res.dose_rate_ <= 0.0 )
+  const SpecUtils::DetectorAnalysisResult * const res = result( info.Env() );
+  if( !res || (res->dose_rate_ <= 0.0) )
     return Napi::Value();
-  return Napi::Number::New( info.Env(), static_cast<double>(res.dose_rate_) );
+  return Napi::Number::New( info.Env(), static_cast<double>(res->dose_rate_) );
 }
 
 /* Returns the name of the detector this result corresponds to.  If null or
@@ -316,12 +317,10 @@ Napi::Value RiidAnaResult::dose_rate(const Napi::CallbackInfo& info)
 */
 Napi::Value RiidAnaResult::detector(const Napi::CallbackInfo& info)
 {
-  assert( m_ana && (m_index < m_ana->results_.size()) );
-  
-  const auto &res = m_ana->results_[m_index];
-  if( res.detector_.empty() )
+  const SpecUtils::DetectorAnalysisResult * const res = result( info.Env() );
+  if( !res || res->detector_.empty() )
     return Napi::Value();
-  return Napi::String::New( info.Env(), res.detector_ );
+  return Napi::String::New( info.Env(), res->detector_ );
 }
 
 
@@ -332,20 +331,31 @@ RiidAnalysis::RiidAnalysis( const Napi::CallbackInfo& info )
     
 }
 
+
+const SpecUtils::DetectorAnalysis *RiidAnalysis::analysis( const Napi::Env &env ) const
+{
+  if( m_ana )
+    return m_ana.get();
+  
+  Napi::TypeError::New( env, "This RiidAnalysis does not refer to an analysis; get RiidAnalysis"
+                        " objects from SpecFile.riidAnalysis()." ).ThrowAsJavaScriptException();
+  return nullptr;
+}//RiidAnalysis::analysis(...)
+
+
   /* Returns Array of Strings representing remarks provided in the spectrum file.
    Returns null if no remarks are provided.
    */
 Napi::Value RiidAnalysis::remarks(const Napi::CallbackInfo& info)
 {
-  assert( m_ana );
-  
-  if( m_ana->remarks_.empty() )
+  const SpecUtils::DetectorAnalysis * const ana = analysis( info.Env() );
+  if( !ana || ana->remarks_.empty() )
     return Napi::Value();
   
   auto arr = Napi::Array::New( info.Env() );
   
-  for( uint32_t i = 0; i < m_ana->remarks_.size(); ++i )
-    arr.Set( i, Napi::String::New(info.Env(), m_ana->remarks_[i]) );
+  for( uint32_t i = 0; i < ana->remarks_.size(); ++i )
+    arr.Set( i, Napi::String::New(info.Env(), ana->remarks_[i]) );
   
   return arr;
 }
@@ -355,11 +365,10 @@ Napi::Value RiidAnalysis::remarks(const Napi::CallbackInfo& info)
 */
 Napi::Value RiidAnalysis::algorithm_name(const Napi::CallbackInfo& info)
 {
-  assert( m_ana );
-  
-  if( m_ana->algorithm_name_.empty() )
+  const SpecUtils::DetectorAnalysis * const ana = analysis( info.Env() );
+  if( !ana || ana->algorithm_name_.empty() )
     return Napi::Value();
-  return Napi::String::New(info.Env(),m_ana->algorithm_name_);
+  return Napi::String::New(info.Env(),ana->algorithm_name_);
 }
 
   /* Creator or implementer of the analysis algorithm.
@@ -367,11 +376,10 @@ Napi::Value RiidAnalysis::algorithm_name(const Napi::CallbackInfo& info)
    */
 Napi::Value RiidAnalysis::algorithm_creator(const Napi::CallbackInfo& info)
 {
-  assert( m_ana );
-  
-  if( m_ana->algorithm_creator_.empty() )
+  const SpecUtils::DetectorAnalysis * const ana = analysis( info.Env() );
+  if( !ana || ana->algorithm_creator_.empty() )
     return Napi::Value();
-  return Napi::String::New(info.Env(),m_ana->algorithm_creator_);
+  return Napi::String::New(info.Env(),ana->algorithm_creator_);
 }
 
   /* Free-form String describing the analysis algorithm. Will be null if not
@@ -379,11 +387,10 @@ Napi::Value RiidAnalysis::algorithm_creator(const Napi::CallbackInfo& info)
    */
 Napi::Value RiidAnalysis::algorithm_description(const Napi::CallbackInfo& info)
 {
-  assert( m_ana );
-  
-  if( m_ana->algorithm_description_.empty() )
+  const SpecUtils::DetectorAnalysis * const ana = analysis( info.Env() );
+  if( !ana || ana->algorithm_description_.empty() )
     return Napi::Value();
-  return Napi::String::New(info.Env(),m_ana->algorithm_description_);
+  return Napi::String::New(info.Env(),ana->algorithm_description_);
 }
 
   /** Returns free-form String describing the overall conclusion of the analysis regarding
@@ -393,11 +400,10 @@ Napi::Value RiidAnalysis::algorithm_description(const Napi::CallbackInfo& info)
    */
 Napi::Value RiidAnalysis::algorithm_result_description(const Napi::CallbackInfo& info)
 {
-  assert( m_ana );
-  
-  if( m_ana->algorithm_result_description_.empty() )
+  const SpecUtils::DetectorAnalysis * const ana = analysis( info.Env() );
+  if( !ana || ana->algorithm_result_description_.empty() )
     return Napi::Value();
-  return Napi::String::New(info.Env(),m_ana->algorithm_result_description_);
+  return Napi::String::New(info.Env(),ana->algorithm_result_description_);
 }
 
 
@@ -406,7 +412,8 @@ Napi::Value RiidAnalysis::algorithm_result_description(const Napi::CallbackInfo&
    */
 Napi::Value RiidAnalysis::results(const Napi::CallbackInfo& info)
 {
-  assert( m_ana );
+  if( !analysis( info.Env() ) )
+    return Napi::Value();
   
   auto arr = Napi::Array::New( info.Env() );
   
