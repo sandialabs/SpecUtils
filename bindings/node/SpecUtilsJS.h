@@ -13,6 +13,7 @@ namespace SpecUtils
   class Measurement;
   class RiidAnalysis;
   class DetectorAnalysis;
+  class DetectorAnalysisResult;
 }
 
 /**
@@ -91,7 +92,13 @@ public:
   Napi::Value detector(const Napi::CallbackInfo& info);
   
 protected:
-  size_t m_index;
+  /* Returns the analysis result this object refers to.  If this object was constructed from
+   JavaScript (rather than obtained from RiidAnalysis.results()), it doesnt refer to a result, so a
+   JavaScript TypeError is scheduled, and nullptr returned.
+   */
+  const SpecUtils::DetectorAnalysisResult *result( const Napi::Env &env ) const;
+  
+  size_t m_index = 0;
   std::shared_ptr<const SpecUtils::DetectorAnalysis> m_ana;
   
   friend class RiidAnalysis;
@@ -156,6 +163,12 @@ public:
 
   
 protected:
+  /* Returns the analysis this object refers to.  If this object was constructed from JavaScript
+   (rather than obtained from SpecFile.riidAnalysis()), a JavaScript TypeError is scheduled, and
+   nullptr returned.
+   */
+  const SpecUtils::DetectorAnalysis *analysis( const Napi::Env &env ) const;
+  
   std::shared_ptr<const SpecUtils::DetectorAnalysis> m_ana;
   
   

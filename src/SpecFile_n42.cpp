@@ -1857,6 +1857,22 @@ class N42CalibrationCache2006
   //  indicate a calibration to use (a number of N42-2006 variants only give the energy calibration
   //  for the first sample)
   std::map<std::string,std::map<size_t,std::shared_ptr<const SpecUtils::EnergyCalibration>>> m_detname_to_cal;
+  
+  // What #get_spectrum_energy_cal found for each Measurement.  <Spectrum> elements are decoded
+  //  concurrently, so m_detname_to_cal is only updated from, and used for, <Spectrum> elements in
+  //  document order, by #resolve_detector_cal, after the decoding is done.
+  struct SpectrumCalResult
+  {
+    std::string det_name;
+    size_t nchannels;
+    std::shared_ptr<const SpecUtils::EnergyCalibration> energy_cal;
+    std::string error_message;
+#if( PERFORM_DEVELOPER_CHECKS && !SpecUtils_BUILD_FUZZING_TESTS )
+    std::string dev_error; //logged if #resolve_detector_cal doesnt find a calibration either
+#endif
+  };//struct SpectrumCalResult
+  
+  std::map<const SpecUtils::Measurement *,SpectrumCalResult> m_spectrum_cal_results;
       
   void parse_dev_pairs_from_xml( const rapidxml::xml_node<char> * const doc_node );
   void parse_cals_by_id_from_xml( const rapidxml::xml_node<char> * const doc_node );
@@ -1871,16 +1887,38 @@ public:
     parse_cals_by_id_from_xml( doc_node );
   }
   
+  /** Gets the energy calibration given by a <Spectrum>s <Calibration> child, or its
+   CalibrationIDs attribute.
+   
+   If `meas` is non-null, the result is recorded for #resolve_detector_cal, which must then be
+   called for `meas`, to possibly give it the last calibration seen for its detector.
+   */
   void get_spectrum_energy_cal( const rapidxml::xml_node<char> *spectrum_node,
                                 const size_t nchannels,
+                                const SpecUtils::Measurement *meas,
                                 shared_ptr<const SpecUtils::EnergyCalibration> &energy_cal,
                                 string &error_message );
       
+  /** To be called, from a single thread, for each Measurement passed to #get_spectrum_energy_cal,
+   in document order, once all the get_spectrum_energy_cal calls for them are done.
+   
+   If `meas` got no calibration from its <Spectrum>, but an earlier <Spectrum> of the same detector
+   (and number of channels) did, returns true, and sets `energy_cal` to that calibration and
+   `error_message` to the error get_spectrum_energy_cal gave for `meas`.
+   */
+  bool resolve_detector_cal( const SpecUtils::Measurement *meas,
+                             shared_ptr<const SpecUtils::EnergyCalibration> &energy_cal,
+                             string &error_message );
+  
+  /** `remember_for_detector`: if true, a calibration found is recorded as the last calibration
+   seen for `det_name` (must only be true when called from a single thread, in document order).
+   */
   void get_calibration_energy_cal( const rapidxml::xml_node<char> *cal_node, const size_t nchannels,
                         const string &det_name,
                         const size_t coefficents_index,
                         shared_ptr<const SpecUtils::EnergyCalibration> &energy_cal,
-                        string &error_message );
+                        string &error_message,
+                        const bool remember_for_detector = true );
       
   /**
     @param coefficents_index The index of the <Coefficients> entry to use, under the <Equation>
@@ -2370,7 +2408,8 @@ void N42CalibrationCache2006::get_calibration_energy_cal( const rapidxml::xml_no
                               const string &det_name,
                               const size_t coefficents_index,
                               shared_ptr<const SpecUtils::EnergyCalibration> &energy_cal,
-                              string &error_message )
+                              string &error_message,
+                              const bool remember_for_detector )
 {
   energy_cal.reset();
       
@@ -2411,7 +2450,8 @@ void N42CalibrationCache2006::get_calibration_energy_cal( const rapidxml::xml_no
       const auto calpos = calinfopos->energy_cals.find(nchannels);
       assert( calpos != end(calinfopos->energy_cals) );
       energy_cal = calpos->second;
-      m_detname_to_cal[det_name][nchannels] = energy_cal;
+      if( remember_for_detector )
+        m_detname_to_cal[det_name][nchannels] = energy_cal;
       return;
     }
   }//end lock on m_mutex
@@ -2434,7 +2474,8 @@ void N42CalibrationCache2006::get_calibration_energy_cal( const rapidxml::xml_no
     calinfo.energy_cals[nchannels] = energy_cal;
     
     calinfopos = m_cal.insert( calinfo ).first;
-    m_detname_to_cal[det_name][nchannels] = energy_cal;
+    if( remember_for_detector )
+      m_detname_to_cal[det_name][nchannels] = energy_cal;
   }//if( energy_cal )
 }//get_calibration_energy_cal( ... )
       
@@ -2485,6 +2526,7 @@ void N42CalibrationCache2006::make_energy_cal(
 /// such.  SHould probably return an error code or something too.
 void N42CalibrationCache2006::get_spectrum_energy_cal( const rapidxml::xml_node<char> *spectrum_node,
                               const size_t nchannels,
+                              const SpecUtils::Measurement *meas,
                               shared_ptr<const SpecUtils::EnergyCalibration> &energy_cal,
                               string &error_message )
 {
@@ -2500,6 +2542,18 @@ void N42CalibrationCache2006::get_spectrum_energy_cal( const rapidxml::xml_node<
       
   const auto det_name_attrib = find_detector_attribute( spectrum_node );
   const string det_name = SpecUtils::xml_value_str( det_name_attrib );
+  
+  // Records the result for #resolve_detector_cal; m_mutex must be locked when called.
+  const auto record_result = [&](){
+    if( meas )
+    {
+      SpectrumCalResult &result = m_spectrum_cal_results[meas];
+      result.det_name = det_name;
+      result.nchannels = nchannels;
+      result.energy_cal = energy_cal;
+      result.error_message = error_message;
+    }
+  };//record_result
       
   //Take the first <Calibration> node (sometimes theres more than one - we'll deal with those cases
   //  later)
@@ -2507,10 +2561,14 @@ void N42CalibrationCache2006::get_spectrum_energy_cal( const rapidxml::xml_node<
        cal_node;
        cal_node = XML_NEXT_TWIN(cal_node) )
   {
-    get_calibration_energy_cal( cal_node, nchannels, det_name, 0, energy_cal, error_message );
+    get_calibration_energy_cal( cal_node, nchannels, det_name, 0, energy_cal, error_message, false );
     
     if( energy_cal )
+    {
+      std::unique_lock<std::mutex> scoped_lock( m_mutex );
+      record_result();
       return;
+    }
   }//for( loop over <Calibration> )
     
   //Lets see if we can find a calibration by ID
@@ -2584,7 +2642,7 @@ void N42CalibrationCache2006::get_spectrum_energy_cal( const rapidxml::xml_node<
       const auto calptrpos = calpos->energy_cals.find(nchannels);
       assert( calptrpos != end(calpos->energy_cals) );
       energy_cal = calptrpos->second;
-      m_detname_to_cal[det_name][nchannels] = energy_cal;
+      record_result();
       return;
     }
       
@@ -2600,28 +2658,17 @@ void N42CalibrationCache2006::get_spectrum_energy_cal( const rapidxml::xml_node<
       
       calinfo.energy_cals[nchannels] = energy_cal;
       calpos = m_cal.insert(calinfo).first;
-      m_detname_to_cal[det_name][nchannels] = energy_cal;
       error_message.clear();
+      record_result();
       return;
     }//if( energy_cal )
   }//for( const string &calid : cal_ids )
       
-  //See if we have seen a calibration for this detector
+  // No calibration found; #resolve_detector_cal will check for one from an earlier <Spectrum> of
+  //  this detector
   {//begin lock on m_mutex
     std::unique_lock<std::mutex> scoped_lock( m_mutex );
-    const auto pos = m_detname_to_cal.find(det_name);
-    if( pos != end(m_detname_to_cal) )
-    {
-      const auto nchanpos = pos->second.find(nchannels);
-      if( nchanpos != end(pos->second) )
-      {
-        assert( nchanpos->second );
-        energy_cal = nchanpos->second;
-        error_message.clear();
-        m_detname_to_cal[det_name][nchannels] = energy_cal;
-      }
-      return;
-    }//if( we have seen a calibration for this detector )
+    record_result();
   }//end lock on m_mutex
   
       
@@ -2635,10 +2682,63 @@ void N42CalibrationCache2006::get_spectrum_energy_cal( const rapidxml::xml_node<
   {
     string msg = "Failed to find calibration for ID='" + cal_IDs_str + "', Det='" + det_name + "'"
                  " (this may an issue with input file, and not parsing code)";
-    log_developer_error( __func__, msg.c_str() );
+    if( meas )
+    {
+      std::unique_lock<std::mutex> scoped_lock( m_mutex );
+      m_spectrum_cal_results[meas].dev_error = msg;
+    }else
+    {
+      log_developer_error( __func__, msg.c_str() );
+    }
   }
 #endif  //#if( PERFORM_DEVELOPER_CHECKS )
 }//void get_spectrum_energy_cal(...)
+  
+  
+bool N42CalibrationCache2006::resolve_detector_cal( const SpecUtils::Measurement *meas,
+                                     shared_ptr<const SpecUtils::EnergyCalibration> &energy_cal,
+                                     string &error_message )
+{
+  energy_cal.reset();
+  error_message.clear();
+  
+  std::unique_lock<std::mutex> scoped_lock( m_mutex );
+  
+  const auto pos = m_spectrum_cal_results.find( meas );
+  if( pos == end(m_spectrum_cal_results) )
+    return false;
+  
+  const SpectrumCalResult result = pos->second;
+  m_spectrum_cal_results.erase( pos );
+  
+  if( result.energy_cal )
+  {
+    m_detname_to_cal[result.det_name][result.nchannels] = result.energy_cal;
+    return false;
+  }
+  
+  //See if we have seen a calibration for this detector
+  const auto detpos = m_detname_to_cal.find( result.det_name );
+  if( detpos != end(m_detname_to_cal) )
+  {
+    const auto nchanpos = detpos->second.find( result.nchannels );
+    if( nchanpos != end(detpos->second) )
+    {
+      assert( nchanpos->second );
+      energy_cal = nchanpos->second;
+      error_message = result.error_message;
+      
+      return true;
+    }
+  }//if( we have seen a calibration for this detector )
+  
+#if( PERFORM_DEVELOPER_CHECKS && !SpecUtils_BUILD_FUZZING_TESTS )
+  if( !result.dev_error.empty() )
+    log_developer_error( __func__, result.dev_error.c_str() );
+#endif
+  
+  return false;
+}//bool resolve_detector_cal(...)
       
 }//namespace for N42CalibrationCache2006
       
@@ -2649,6 +2749,9 @@ namespace SpecUtils
 const string N42DecodeHelper2006_failed_decode_title = "AUniqueStringToMarkThatThisDecodingFailed";
 struct N42DecodeHelper2006
 {
+  /** The (<CountDoseData>, Measurement) pairs that a worker has applied. */
+  typedef std::set<std::pair<const rapidxml::xml_node<char> *,const SpecUtils::Measurement *>> AppliedDoseData_t;
+  
   const rapidxml::xml_node<char> *m_spec_node;
   std::mutex *m_mutex;
   std::shared_ptr<SpecUtils::Measurement> m_meas;
@@ -2656,6 +2759,10 @@ struct N42DecodeHelper2006
   const rapidxml::xml_node<char> *m_dose_data_parent;
   const rapidxml::xml_node<char> *m_doc;
   N42CalibrationCache2006 &m_energy_cal;
+  
+  // If non-null, each <CountDoseData> applied to m_meas is recorded here (under *m_mutex), so the
+  //  caller wont apply it to m_meas a second time (applying it is not idempotent).
+  AppliedDoseData_t *m_applied_dose_data;
       
   N42DecodeHelper2006( const rapidxml::xml_node<char> *node_in,
                        std::mutex *mutex_ptr,
@@ -2663,16 +2770,19 @@ struct N42DecodeHelper2006
                        std::shared_ptr<SpecUtils::DetectorAnalysis> analysis_info_ptr,
                        const rapidxml::xml_node<char> *dose_data_parent,
                        const rapidxml::xml_node<char> *doc_node,
-                       N42CalibrationCache2006 &energy_cal )
+                       N42CalibrationCache2006 &energy_cal,
+                       AppliedDoseData_t *applied_dose_data = nullptr )
     : m_spec_node( node_in ),
     m_mutex( mutex_ptr ),
     m_meas( meas ),
     m_analysis_info( analysis_info_ptr ),
     m_dose_data_parent( dose_data_parent ),
     m_doc( doc_node ),
-    m_energy_cal( energy_cal )
+    m_energy_cal( energy_cal ),
+    m_applied_dose_data( applied_dose_data )
   {
     assert( meas );
+    assert( !applied_dose_data || mutex_ptr );
   }
     
   static void filter_valid_measurements( vector< std::shared_ptr<SpecUtils::Measurement> > &meass )
@@ -2693,6 +2803,43 @@ struct N42DecodeHelper2006
     meass.swap( valid_meass );
   }
     
+  
+  /** Gives each Measurement whose <Spectrum> had no energy calibration of its own, the last
+   calibration seen, in document order, for its detector (a number of N42-2006 variants only give
+   the calibration for the first sample).
+   
+   Must be called once the decode workers for `meass` are done, but before
+   #filter_valid_measurements; `meass` must be in document order.
+   */
+  static void set_detector_fallback_cals( const vector<std::shared_ptr<SpecUtils::Measurement>> &meass,
+                                          N42CalibrationCache2006 &energy_cal_cache )
+  {
+    for( const std::shared_ptr<SpecUtils::Measurement> &meas : meass )
+    {
+      string cal_error_msg;
+      shared_ptr<const EnergyCalibration> energy_cal;
+      
+      // Must be called even for failed decodes, as their calibration may be used by later spectra
+      if( !meas || !energy_cal_cache.resolve_detector_cal( meas.get(), energy_cal, cal_error_msg ) )
+        continue;
+      
+      if( meas->title_ == N42DecodeHelper2006_failed_decode_title )
+        continue;
+      
+      meas->energy_calibration_ = energy_cal;
+      
+      // The decode worker added the error from this spectrums own calibration as a warning, before
+      //  this calibration was found for it.
+      if( !cal_error_msg.empty() )
+      {
+        const auto pos = std::find( meas->parse_warnings_.rbegin(), meas->parse_warnings_.rend(), cal_error_msg );
+        if( pos != meas->parse_warnings_.rend() )
+          meas->parse_warnings_.erase( (pos + 1).base() );
+      }
+    }//for( const std::shared_ptr<SpecUtils::Measurement> &meas : meass )
+  }//void set_detector_fallback_cals(...)
+  
+  
   static void decode_2006_n42_spectrum_node( const rapidxml::xml_node<char> *spec_node,
                                       N42CalibrationCache2006 &energy_cal_cache,
                                       SpecUtils::Measurement &meas )
@@ -3010,7 +3157,7 @@ struct N42DecodeHelper2006
       
       //Only get energy calibration if there is more than one channel (e.g., not for GMTubes)
       if( contents->size() > 1 )
-        energy_cal_cache.get_spectrum_energy_cal( spec_node, contents->size(), energy_cal, cal_error_msg );
+        energy_cal_cache.get_spectrum_energy_cal( spec_node, contents->size(), &meas, energy_cal, cal_error_msg );
           
       if( energy_cal )
       {
@@ -3079,13 +3226,22 @@ struct N42DecodeHelper2006
             ++nspectra;
         }
           
+        const auto apply_dose_data = [this]( const rapidxml::xml_node<char> *dose_data ){
+          m_meas->set_n42_2006_count_dose_data_info( dose_data );
+          if( m_applied_dose_data )
+          {
+            std::lock_guard<std::mutex> lock( *m_mutex );
+            m_applied_dose_data->insert( std::make_pair( dose_data, m_meas.get() ) );
+          }
+        };//apply_dose_data(...)
+        
         for( const rapidxml::xml_node<char> *dose_data = xml_first_node_nso( m_dose_data_parent, "CountDoseData", xmlns );
             dose_data;
             (dose_data = XML_NEXT_TWIN(dose_data)))
         {
           if( nspectra < 2 )
           {
-            m_meas->set_n42_2006_count_dose_data_info( dose_data );
+            apply_dose_data( dose_data );
           }else
           {
             const rapidxml::xml_node<char> *starttime = XML_FIRST_NODE(dose_data, "StartTime");
@@ -3101,7 +3257,7 @@ struct N42DecodeHelper2006
               if( (m_meas->detector_name_ == name)
                  || SpecUtils::istarts_with(m_meas->detector_name_, name + "_intercal_") )
               {
-                m_meas->set_n42_2006_count_dose_data_info( dose_data );
+                apply_dose_data( dose_data );
               }
               
               continue;
@@ -3117,7 +3273,7 @@ struct N42DecodeHelper2006
             //const float realtime = time_duration_string_to_seconds(realtime->value(), realtime->value_size());
             
             if( thisdelta < std::chrono::seconds(10) )
-              m_meas->set_n42_2006_count_dose_data_info( dose_data );
+              apply_dose_data( dose_data );
           }
         }//for( loop over CountDoseData nodes, dos )
       }//if( m_dose_data_parent )
@@ -4472,7 +4628,10 @@ public:
           if( !value_node || !value_node->value_size() )
             continue;
           
-          const string det_info_ref = xml_value_str( det_attrib );
+          string det_info_ref = xml_value_str( det_attrib );
+          if( det_info_ref == s_unnamed_det_placeholder )
+            det_info_ref.clear();
+          
           shared_ptr<Measurement> meas = meas_for_det( det_info_ref );
           if( !meas && (spectrum_meas.size() == 1) && det_info_ref.empty() )
             meas = spectrum_meas[0];
@@ -4815,11 +4974,13 @@ public:
     {
       //This is vestigial for SpecFile_2012N42_VERSION==2
       const rapidxml::xml_node<char> *title_node = XML_FIRST_NODE(extension_node, "InterSpec:Title");
-      meas->title_ = xml_value_str( title_node );
+      if( title_node )
+        meas->title_ = xml_value_str( title_node );
       
       //This is vestigial for SpecFile_2012N42_VERSION==1
       const rapidxml::xml_node<char> *type_node = XML_FIRST_NODE(extension_node, "InterSpec:DetectorType");
-      meas->detector_description_ = xml_value_str( type_node );
+      if( type_node )
+        meas->detector_description_ = xml_value_str( type_node );
     }//if( detector_type_.size() || title_.size() )
   }//void decode_2012_N42_detector_quality(...)
   
@@ -5804,6 +5965,10 @@ namespace SpecUtils
     {
       vector<const rapidxml::xml_node<char> *> countdoseNodes, locationNodes;
       
+      // The <CountDoseData> the decode workers apply, so the loop over countdoseNodes, below, wont
+      //  apply them to the same Measurement again.
+      N42DecodeHelper2006::AppliedDoseData_t applied_dose_data;
+      
       for( const rapidxml::xml_node<char> *measurement = xml_first_node_nso( document_node, "Measurement", xmlns );
           measurement;
           measurement = XML_NEXT_TWIN(measurement) )
@@ -5817,7 +5982,8 @@ namespace SpecUtils
           measurements_.push_back( meas );
           workerpool.post( N42DecodeHelper2006( spectrum, &queue_mutex,
                                                meas, analysis_info,
-                                               measurement, document_node, energy_cal ) );
+                                               measurement, document_node, energy_cal,
+                                               &applied_dose_data ) );
         }
         
         for( const rapidxml::xml_node<char> *dose = xml_first_node_nso( measurement, "CountDoseData", xmlns );
@@ -5857,6 +6023,7 @@ namespace SpecUtils
       
       workerpool.join();
       
+      N42DecodeHelper2006::set_detector_fallback_cals( measurements_, energy_cal );
       N42DecodeHelper2006::filter_valid_measurements( measurements_ );
       
       //This loop may be taken care of by N42DecodeHelper2006 anyway
@@ -5874,11 +6041,16 @@ namespace SpecUtils
         
         //bool addedCountDose = false;
         
+        const auto applied_by_worker = [&applied_dose_data,dose]( const shared_ptr<Measurement> &m ) -> bool {
+          return applied_dose_data.count( std::make_pair( dose, m.get() ) ) > 0;
+        };
+        
         //find the nearest measurements and set intfo from it
         if( measurements_.size() == 1 )
         {
-          //If only one measurement, set the data no matter whate
-          measurements_[0]->set_n42_2006_count_dose_data_info( dose );
+          //If only one measurement, set the data no matter whate (if a worker hasnt already)
+          if( !applied_by_worker( measurements_[0] ) )
+            measurements_[0]->set_n42_2006_count_dose_data_info( dose );
           //addedCountDose = true;
         }else if( measurements_.size() )
         {
@@ -5909,7 +6081,8 @@ namespace SpecUtils
               if( nearestindex >= 0
                  && smallestdelta < chrono::minutes(1) )
               {
-                if( !measurements_[nearestindex]->contained_neutron_ )
+                if( !measurements_[nearestindex]->contained_neutron_
+                   && !applied_by_worker( measurements_[nearestindex] ) )
                 {
                   measurements_[nearestindex]->set_n42_2006_count_dose_data_info( dose );
                   //addedCountDose = true;
@@ -6043,6 +6216,7 @@ namespace SpecUtils
           
           workerpool.join();
           
+          N42DecodeHelper2006::set_detector_fallback_cals( measurements_this_node, energy_cal );
           
           N42DecodeHelper2006::filter_valid_measurements( measurements_this_node );
           
@@ -6163,6 +6337,8 @@ namespace SpecUtils
           }//for( loop over <DetectorMeasurement> nodes under current <DetectorData> )
           
           workerpool.join();
+          
+          N42DecodeHelper2006::set_detector_fallback_cals( measurements_this_node, energy_cal );
           
           //Avid system in ref67CSUPJ531 has one Gamma, and one Nuetron
           //  DetectorMeasurement node for each <DetectorData> node, where the
@@ -6615,6 +6791,8 @@ namespace SpecUtils
             }//for( loop over <SpectrumSummed> )
             
             workerpool.join();
+            
+            N42DecodeHelper2006::set_detector_fallback_cals( measurements_this_node, energy_cal );
             
             for( size_t i = 0; i < measurements_this_node.size(); ++i )
             {
@@ -7271,7 +7449,8 @@ namespace SpecUtils
         
         if( result.real_time_ > 0.f )
         {
-          snprintf( buffer, sizeof(buffer), "%1.8E", (result.dose_rate_*result.real_time_) );
+          // dose_rate_ is in uSv/h, and real_time_ in seconds
+          snprintf( buffer, sizeof(buffer), "%1.8E", (result.dose_rate_*result.real_time_/3600.0) );
           val = doc->allocate_string( buffer );
           xml_node<char> *TotalDoseValue = doc->allocate_node( node_element, "TotalDoseValue", val );
           attr = doc->allocate_attribute( "units", "\xc2\xb5Sv" ); //\xc2\xb5 --> micro
@@ -8970,8 +9149,15 @@ namespace SpecUtils
         // The neutron background isnt always at the same time, or same duration, so dont combine
         //  in these cases
         const float gamma_rt = gamma_only_back->real_time();
-        if( ((neut_only_back->start_time() - gamma_only_back->start_time()) < chrono::seconds(15))   //Arbitrary 15 seconds
-           && fabs((neut_only_back->real_time() - gamma_rt) < 0.01*gamma_rt) )  //Arbitrary 1% match
+        const time_point_t &neut_start = neut_only_back->start_time();
+        const time_point_t &gamma_start = gamma_only_back->start_time();
+        const bool same_start = (neut_start == gamma_start)
+                                || (!is_special(neut_start) && !is_special(gamma_start)
+                                    && (((neut_start > gamma_start) ? (neut_start - gamma_start)
+                                                                    : (gamma_start - neut_start))
+                                        < chrono::seconds(15)));  //Arbitrary 15 seconds
+        if( same_start
+           && (fabs(neut_only_back->real_time() - gamma_rt) < 0.01*gamma_rt) )  //Arbitrary 1% match
         {
           gamma_only_back->contained_neutron_ = true;
           gamma_only_back->remarks_.push_back( "Neutron and gamma backgrounds have been combined into a single record." );
@@ -9512,17 +9698,21 @@ namespace SpecUtils
                     || istarts_with(letters, "micro" )
                     || istarts_with(letters, "\xc2\xb5" ) )
               activity_units = 1.0E-6;
-            else if( starts_with(letters, "m" )
-                    || istarts_with(letters, "milli" ) )
+            else if( istarts_with(letters, "milli" ) )  //Must be checked before "M" (e.g., "MilliCi")
+              activity_units = 1.0E-3;
+            else if( starts_with(letters, "M" )
+                    || istarts_with(letters, "mega" ) )  //Must be checked before "m"
+              activity_units = 1.0E+6;
+            else if( starts_with(letters, "m" ) )
               activity_units = 1.0E-3;
             else if( istarts_with(letters, "b" )
                     || istarts_with(letters, "c" ) )
               activity_units = 1.0;
             else if( istarts_with(letters, "k" ) )
               activity_units = 1.0E+3;
-            else if( starts_with(letters, "M" )
-                    || istarts_with(letters, "mega" ) )
-              activity_units = 1.0E+6;
+            else if( starts_with(letters, "G" )
+                    || istarts_with(letters, "giga" ) )
+              activity_units = 1.0E+9;
             else
               activity_units = 0.0;
             
@@ -9531,8 +9721,8 @@ namespace SpecUtils
             
             if( hasc && !hasb )
               activity_units *= 3.7e+10;
-            else
-              activity_units = 1.0e+3; //0.0;
+            else if( !hasb || (activity_units == 0.0) )
+              activity_units = 1.0e+3; //Unrecognized units, so assume kBq (the N42-2012 units)
           }//if( activity_units_att && activity_units_att->value() )
           
           xml_value_to_flt(nuc_activity_node, result.activity_);
@@ -9610,7 +9800,8 @@ namespace SpecUtils
         xml_value_to_flt(total_dose_node, total_dose );
         if( (result.dose_rate_> 0.0f) && (total_dose > 0.0f) )
         {
-          result.real_time_ = total_dose / result.dose_rate_;
+          // TotalDoseValue is in uSv, and AverageDoseRateValue in uSv/h
+          result.real_time_ = 3600.0f * total_dose / result.dose_rate_;
         }else if( total_dose > 0.0f )
         {
           //Uhhhg, this isnt correct, but maybe better than nothing?

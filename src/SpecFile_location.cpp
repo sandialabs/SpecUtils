@@ -232,8 +232,9 @@ float RelativeLocation::azimuth() const
   
   const double rad_to_deg = 180.0 / 3.14159265358979323846;
   
-  // Note y and z swapped below
-  const double x = coordinates_[0], y = coordinates_[2];
+  // Azimuth is measured from the detector axis (dz), with positive values towards +dx (see dx()
+  //  and dz()), so below we compute atan2( dx, dz ), using `x` for dz, and `y` for dx.
+  const double x = coordinates_[2], y = coordinates_[0];
   
   if( x > 0 )
     return static_cast<float>( rad_to_deg * atan( y / x ) );
@@ -279,12 +280,13 @@ float RelativeLocation::inclination() const
   const double y = IsNan(coordinates_[2]) ? 0.0f : coordinates_[2];
   const double z = IsNan(coordinates_[1]) ? 0.0f : coordinates_[1];
   
-  const double r = sqrt( x*x + y*x + z*z );
+  const double r = sqrt( x*x + y*y + z*z );
   
   if( fabs(r) <= numeric_limits<float>::epsilon() ) //reasonably arbitrary
     return 0.0f;
   
-  return static_cast<float>( rad_to_deg * acos( z / r ) );
+  // Inclination is the elevation above the horizontal plane (see dy()), not the angle from vertical
+  return static_cast<float>( rad_to_deg * asin( z / r ) );
 }//inclination()
 
 
@@ -310,7 +312,7 @@ float RelativeLocation::distance() const
   const double y = IsNan(coordinates_[2]) ? 0.0f : coordinates_[2];
   const double z = IsNan(coordinates_[1]) ? 0.0f : coordinates_[1];
   
-  return static_cast<float>( sqrt( x*x + y*x + z*z ) );
+  return static_cast<float>( sqrt( x*x + y*y + z*z ) );
 }//distance()
 
 

@@ -139,9 +139,18 @@ namespace SpecUtils
     if( is_special(t) )
       return "";
     
-    const auto t_as_days = date::floor<date::days>(t);
+    // We'll round to nearest hundredth; not really sure if rounding, or truncating is the proper
+    //  thing to do.  If the fraction rounds up to a whole second, carry it into the seconds.
+    const time_point_t whole_secs = date::floor<chrono::seconds>(t);
+    const auto microsecs = date::round<chrono::microseconds>( t - whole_secs );
+    int hundreth = static_cast<int>( std::round( microsecs.count() / 10000.0 ) ); //round to nearest hundredth of a second
+    const time_point_t rounded_t = (hundreth >= 100) ? (whole_secs + chrono::seconds(1)) : whole_secs;
+    if( hundreth >= 100 )
+      hundreth = 0;
+    
+    const auto t_as_days = date::floor<date::days>(rounded_t);
     const date::year_month_day t_ymd = date::year_month_day{t_as_days};
-    const date::hh_mm_ss<time_point_t::duration> time_of_day = date::make_time(t - t_as_days);
+    const date::hh_mm_ss<time_point_t::duration> time_of_day = date::make_time(rounded_t - t_as_days);
     
     const int year = static_cast<int>( t_ymd.year() );
     const int day = static_cast<int>( static_cast<unsigned>( t_ymd.day() ) );
@@ -149,9 +158,6 @@ namespace SpecUtils
     const int mins = static_cast<int>( time_of_day.minutes().count() );
     const int secs = static_cast<int>( time_of_day.seconds().count() );
     const char * const month = month_number_to_Str( static_cast<unsigned>(t_ymd.month()) );
-    const auto microsecs = date::round<chrono::microseconds>( time_of_day.subseconds() );
-    // We'll round to nearest hundredth; not really sure if rounding, or truncating is the proper thing to do.
-    const int hundreth = static_cast<int>( std::round( microsecs.count() / 10000.0 ) ); //round to nearest hundredth of a second
     
     char buffer[32];
     snprintf( buffer, sizeof(buffer), "%02i-%s-%04i %02i:%02i:%02i.%02i",
@@ -159,7 +165,7 @@ namespace SpecUtils
     
     
     // For development, check if we can get the same answer using the date library
-    string answer = date::format("%d-%b-%Y %H:%M:%S", date::floor<chrono::seconds>(t));
+    string answer = date::format("%d-%b-%Y %H:%M:%S", date::floor<chrono::seconds>(rounded_t));
     char fractional[32];
     snprintf(fractional, sizeof(fractional), ".%02i", hundreth);
     answer += fractional;
@@ -408,7 +414,7 @@ namespace SpecUtils
     //middle: whether to try a middle endian (date start with month number)
     //  date decoding first, or alternatively little endian (date start with day
     //  number).  Both endians will be tried, this just selects which one first.
-    const bool middle = (endian == MiddleEndianFirst);
+    const bool middle = (endian == MiddleEndianFirst || endian == MiddleEndianOnly);
     const bool only = (endian == MiddleEndianOnly || endian == LittleEndianOnly);
     
     // The `bool` in the std::pair indicates whether the format flag reads in AM/PM or not.
@@ -544,6 +550,9 @@ namespace SpecUtils
     {
       const bool fmt_is_am_pm = formats[i].first;
       const string fmt = formats[i].second;
+      if( fmt.empty() ) //The "*EndianOnly" options blank out some formats
+        continue;
+
       size_t pos = fmt.find("%r");
       if( pos == string::npos )
         pos = fmt.find("%p");

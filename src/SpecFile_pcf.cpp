@@ -130,6 +130,21 @@ namespace
     return pcf_det_name_to_dev_pair_index( name, col, panel, mca );
   };//pcf_det_name_to_dev_pair_index lambda
   
+  
+  /** Converts a rounded deviation pair value to the int16_t stored in the compressed PCF layout.
+   Out of range values are clamped, and NaN/Inf give zero, since casting them is undefined behavior.
+   */
+  int16_t pcf_compressed_dev_pair_value( const float rounded_value )
+  {
+    if( IsNan(rounded_value) || IsInf(rounded_value) )
+      return 0;
+    if( rounded_value >= static_cast<float>( std::numeric_limits<int16_t>::max() ) )
+      return std::numeric_limits<int16_t>::max();
+    if( rounded_value <= static_cast<float>( std::numeric_limits<int16_t>::min() ) )
+      return std::numeric_limits<int16_t>::min();
+    return static_cast<int16_t>( rounded_value );
+  }//pcf_compressed_dev_pair_value(...)
+
 }//namespace
 
 
@@ -150,6 +165,7 @@ void SpecFile::pcf_file_channel_info( size_t &nchannel,
   
   bool use_lower_channel = true;
   std::shared_ptr<const std::vector<float>> lower_e_bin;
+  size_t nchannel_uncal = 0; //Max channels of measurements skipped below; write_pcf still writes them
   
   for( const auto &meas : measurements_ )
   {
@@ -157,7 +173,10 @@ void SpecFile::pcf_file_channel_info( size_t &nchannel,
     
     const auto &cal = meas->energy_calibration_;
     if( !cal || (cal->type() == EnergyCalType::InvalidEquationType) || (nmeaschann <= 7) )
+    {
+      nchannel_uncal = std::max( nchannel_uncal, nmeaschann );
       continue;
+    }
     
     const size_t ncalchannel = cal->num_channels();
     assert( ncalchannel == nmeaschann );
@@ -239,6 +258,9 @@ void SpecFile::pcf_file_channel_info( size_t &nchannel,
       lower_channel_energies = binning;
     }//if( we can re-use lower channel energies ) / else ( we create new ones )
   }//if( we will use lower channel energies )
+  
+  //Measurements without a valid energy calibration are also written, so records must fit them too
+  nchannel = std::max( nchannel, nchannel_uncal );
   
   //We need to round nchannel_file up to the nearest 64 channels since each
   // record must be multiple of 256 bytes
@@ -485,11 +507,11 @@ void SpecFile::write_deviation_pairs_to_pcf( std::ostream &ostr ) const
       if( need_compress_pairs )
       {
 #if( defined(_MSC_VER) && _MSC_VER <= 1700 )
-        const int16_t energy = static_cast<int16_t>( (pairs[i].first<0.0f) ? pairs[i].first-0.5f : pairs[i].first+0.5f );
-        const int16_t offset = static_cast<int16_t>( (pairs[i].second<0.0f) ? pairs[i].second-0.5f : pairs[i].second+0.5f );
+        const int16_t energy = pcf_compressed_dev_pair_value( (pairs[i].first<0.0f) ? pairs[i].first-0.5f : pairs[i].first+0.5f );
+        const int16_t offset = pcf_compressed_dev_pair_value( (pairs[i].second<0.0f) ? pairs[i].second-0.5f : pairs[i].second+0.5f );
 #else
-        const int16_t energy = static_cast<int16_t>( roundf(pairs[i].first) );
-        const int16_t offset = static_cast<int16_t>( roundf(pairs[i].second) );
+        const int16_t energy = pcf_compressed_dev_pair_value( roundf(pairs[i].first) );
+        const int16_t offset = pcf_compressed_dev_pair_value( roundf(pairs[i].second) );
 #endif
         memcpy( &(dev_pair_data[bytepos + 0]), &energy, 2 );
         memcpy( &(dev_pair_data[bytepos + 2]), &offset, 2 );
@@ -537,11 +559,11 @@ void SpecFile::write_deviation_pairs_to_pcf( std::ostream &ostr ) const
             if( need_compress_pairs )
             {
 #if( defined(_MSC_VER) && _MSC_VER <= 1700 )
-              const int16_t energy = static_cast<int16_t>( (dpairs[i].first<0.0f) ? dpairs[i].first-0.5f : dpairs[i].first+0.5f );
-              const int16_t offset = static_cast<int16_t>( (dpairs[i].second<0.0f) ? dpairs[i].second-0.5f : dpairs[i].second+0.5f );
+              const int16_t energy = pcf_compressed_dev_pair_value( (dpairs[i].first<0.0f) ? dpairs[i].first-0.5f : dpairs[i].first+0.5f );
+              const int16_t offset = pcf_compressed_dev_pair_value( (dpairs[i].second<0.0f) ? dpairs[i].second-0.5f : dpairs[i].second+0.5f );
 #else
-              const int16_t energy = static_cast<int16_t>( roundf(dpairs[i].first) );
-              const int16_t offset = static_cast<int16_t>( roundf(dpairs[i].second) );
+              const int16_t energy = pcf_compressed_dev_pair_value( roundf(dpairs[i].first) );
+              const int16_t offset = pcf_compressed_dev_pair_value( roundf(dpairs[i].second) );
 #endif
               memcpy( &(dev_pair_data[bytepos + 0]), &energy, 2 );
               memcpy( &(dev_pair_data[bytepos + 2]), &offset, 2 );
@@ -986,7 +1008,30 @@ bool SpecFile::write_pcf( std::ostream &outputstrm ) const
                           || caltype == SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial) )
       {
         calib_coef = SpecUtils::polynomial_coef_to_fullrangefraction( calib_coef, meas->gamma_counts_->size() );
-      }
+      }else if( num_channel && (caltype == SpecUtils::EnergyCalType::LowerChannelEdge)
+               && !(lower_channel_energies && (lower_channel_energies->size() > 7)) )
+      {
+        //Without the file-wide "Energy" record, the channel energies (currently in `calib_coef`)
+        //  must be written as FRF coefficients; we'll use a least-squares cubic FRF, or if that isnt
+        //  a valid (increasing) calibration, a line through the first and last channel energies.
+        const vector<float> energies = calib_coef;
+        vector<pair<float,float>> frac_to_energy( energies.size() );
+        for( size_t i = 0; i < energies.size(); ++i )
+          frac_to_energy[i] = pair<float,float>( static_cast<float>( double(i) / num_channel ), energies[i] );
+        
+        try
+        {
+          calib_coef = SpecUtils::fit_poly_energy_cal_from_points( frac_to_energy, std::min( energies.size(), size_t(4) ) );
+          
+          EnergyCalibration test_cal;
+          test_cal.set_full_range_fraction( static_cast<size_t>(num_channel), calib_coef, {} ); //throws if invalid
+        }catch( std::exception & )
+        {
+          calib_coef.clear();
+          if( energies.size() > 1 )
+            calib_coef = { energies.front(), energies.back() - energies.front() };
+        }
+      }//if( polynomial ) / else if( lower channel energies we cant write as the "Energy" record )
       
       offset         = (calib_coef.size() > 0) ? calib_coef[0] : 0.0f;
       gain           = (calib_coef.size() > 1) ? calib_coef[1] : 0.0f;
@@ -1106,6 +1151,8 @@ bool SpecFile::load_from_pcf( std::istream &input )
     const istream::pos_type eof_pos = input.tellg();
     input.seekg( orig_pos, ios::beg );
     const size_t filelen = static_cast<size_t>( 0 + eof_pos - orig_pos );
+    //`filelen` is relative to `orig_pos`, but tellg() positions are absolute, so compare those to `fileend`
+    const size_t fileend = static_cast<size_t>( 0 + eof_pos );
     
     if( filelen && (filelen < 512) )
       throw runtime_error( "File to small" );
@@ -1211,8 +1258,13 @@ bool SpecFile::load_from_pcf( std::istream &input )
               memcpy( vals, &(dev_pair_bytes[byte_pos]), 160 );
               for( int i = 0; i < 20; ++i )
               {
-                last_nonzero = (vals[2*i] || vals[2*i+1]) ? i+1 : last_nonzero;
+                //Skip pairs with a NaN or Inf; the energy calibration code ignores them as well
+                if( IsNan(vals[2*i]) || IsInf(vals[2*i]) || IsNan(vals[2*i+1]) || IsInf(vals[2*i+1]) )
+                  continue;
+                
                 devpairs.push_back( pair<float,float>(vals[2*i],vals[2*i+1]) );
+                if( vals[2*i] || vals[2*i+1] )
+                  last_nonzero = static_cast<int>( devpairs.size() );
               }
             }//if( compressed ) / else
             
@@ -1335,7 +1387,7 @@ bool SpecFile::load_from_pcf( std::istream &input )
     map<vector<float>,vector<shared_ptr<Measurement>>> energy_coeffs_to_meas;
     
     
-    while( input.good() && static_cast<size_t>(input.tellg()) < (filelen-256) )
+    while( input.good() && static_cast<size_t>(input.tellg()) < (fileend-256) )
     {
       ++record_number;
       
@@ -1453,7 +1505,7 @@ bool SpecFile::load_from_pcf( std::istream &input )
 
       const size_t data_bytes_needed = static_cast<size_t>(num_channel) * 4;
       const size_t current_pos = static_cast<size_t>( input.tellg() );
-      if( filelen && ((current_pos + data_bytes_needed) > filelen) )
+      if( filelen && ((current_pos + data_bytes_needed) > fileend) )
         throw runtime_error( "Channel data extends past end of file" );
 
 
@@ -1504,8 +1556,8 @@ bool SpecFile::load_from_pcf( std::istream &input )
         const size_t nrecords_used = (speclen + bytes_per_record - 1) / bytes_per_record;
         const size_t nextpos = static_cast<size_t>( 0 + specstart )
                                + std::max( size_t(1), nrecords_used ) * bytes_per_record;
-        if( nextpos > filelen )
-          input.seekg( filelen, ios::beg );
+        if( nextpos > fileend )
+          input.seekg( fileend, ios::beg );
         else
           input.seekg( nextpos, ios::beg );
       }//if( speclen != (4*NRPS) )
@@ -1868,7 +1920,7 @@ bool SpecFile::load_from_pcf( std::istream &input )
         int last_assigned = -1;
         for( size_t i = first_sample; i > 0; --i )
         {
-          auto &m = measurements_[i];
+          auto &m = measurements_[i-1];  //Records [0, first_sample) are the un-numbered ones
           int val = -1;
           set<int> &samples = sample_nums[m->detector_name_];
           if( !samples.count(last_assigned) )

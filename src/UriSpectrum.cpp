@@ -522,6 +522,19 @@ string to_hex_bytes_str( const string &input )
   
   return answer;
 }
+
+
+/** Rounds a lossy (wavelet) reconstructed channel value to an integer count; NaN or negative
+ values give zero, and values past the `uint32_t` range saturate, so the cast is always defined.
+ */
+uint32_t lossy_value_to_count( const float v )
+{
+  if( !(v > 0.0f) )
+    return 0;
+  if( v >= 4294967296.0f )
+    return std::numeric_limits<uint32_t>::max();
+  return static_cast<uint32_t>( v + 0.5f );
+}
 }//namespace
 
 
@@ -969,8 +982,10 @@ vector<string> url_encode_spectrum( const UrlSpectrum &m,
     }//if( we have energy calibration info - that we can use )
   }//if( !skip_energy )
   
-  // Lamdba to remove parts of a string that would look like a field delimiter
-  //  i.e., a space, followed by a colon, followed by an upper-case letter
+  // Lamdba to remove parts of a string that would look like a field delimiter to the decoder,
+  //  i.e., a space, followed by an upper-case letter, followed by a colon (e.g., " S:").
+  //  Also replaces a colon that has a space before it and an upper-case letter after it (the
+  //  original, historical, check - kept so output for such text stays the same).
   //  TODO: Just replaces colon with a space, for now - perhaps we should define some 'escape' sequence
   auto remove_field_delimiters = []( string input ) -> string {
     size_t pos = 0;
@@ -984,6 +999,9 @@ vector<string> url_encode_spectrum( const UrlSpectrum &m,
       const char next_char = ((pos+1) < input.size()) ? input[pos+1] : 'A';
       
       if( (prev_char == ' ') && (next_char >= 'A') && (next_char <= 'Z') )
+        input[pos] = ' ';
+
+      if( (pos >= 2) && (input[pos-2] == ' ') && (prev_char >= 'A') && (prev_char <= 'Z') )
         input[pos] = ' ';
     }//while( (pos + 1) < input.size() )
     
@@ -1671,7 +1689,8 @@ std::vector<UrlSpectrum> spectrum_decode_first_url( const std::string &url,
   //  spectrum count (e.g., wrote 0, decoding to 1, while embedding two spectra), and such URIs
   //  used to decode fine.  `get_spectrum_url_info` already caps the number of URLs/spectra at 16,
   //  so this fixed bound keeps the recursion to a small, safe depth while staying tolerant.
-  const size_t max_embedded_spectra = 8;
+  //  Use the same 16 the URI header can declare (the encoders write up to 9 spectra).
+  const size_t max_embedded_spectra = 16;
   if( recursion_depth >= max_embedded_spectra )
     throw runtime_error( "spectrum_decode_first_url: more embedded spectra than allowed." );
 
@@ -1871,10 +1890,7 @@ std::vector<UrlSpectrum> spectrum_decode_first_url( const std::string &url,
 
       spec.m_channel_data.resize( recon.size() );
       for( size_t i = 0; i < recon.size(); ++i )
-      {
-        float v = recon[i];
-        spec.m_channel_data[i] = static_cast<uint32_t>( (v < 0.0f) ? 0.0f : (v + 0.5f) );
-      }
+        spec.m_channel_data[i] = lossy_value_to_count( recon[i] );
     }
   }
   else if( info.m_encode_options & EncodeOptions::CsvChannelData )
@@ -1977,10 +1993,9 @@ std::vector<UrlSpectrum> spectrum_decode_first_url( const std::string &url )
 }//std::vector<UrlSpectrum> spectrum_decode_first_url( std::string url )
 
 
-std::vector<uint32_t> spectrum_decode_not_first_url( std::string url )
+/** Decodes the channel data of a not-first URL, from its already parsed info. */
+static std::vector<uint32_t> spectrum_decode_not_first_url_data( EncodedSpectraInfo &info )
 {
-  EncodedSpectraInfo info = get_spectrum_url_info( url );
-  
   if( info.m_url_num == 0 )
     throw runtime_error( "spectrum_decode_not_first_url: URL indicates it is first URL" );
   
@@ -2020,6 +2035,14 @@ std::vector<uint32_t> spectrum_decode_not_first_url( std::string url )
   }//if( CSV ) / else
   
   return answer;
+}//std::vector<uint32_t> spectrum_decode_not_first_url_data( EncodedSpectraInfo &info )
+
+
+std::vector<uint32_t> spectrum_decode_not_first_url( std::string url )
+{
+  EncodedSpectraInfo info = get_spectrum_url_info( url );
+
+  return spectrum_decode_not_first_url_data( info );
 }//std::vector<uint32_t> spectrum_decode_not_first_url( std::string url )
 
 
@@ -2032,6 +2055,26 @@ std::vector<UrlSpectrum> decode_spectrum_urls( vector<string> urls )
   
   if( info.m_url_num != 0 )
     throw runtime_error( "decode_spectrum_urls: URL indicates this is not first URL" );
+
+  // All the parts of a multi-part URI are needed (the first part alone holds only zero-compressed
+  //  counts, or a piece of a wavelet blob), and a single-part URI can not be followed by more.
+  if( urls.size() != info.m_number_urls )
+    throw runtime_error( "decode_spectrum_urls: first URL indicates "
+                         + std::to_string( static_cast<int>(info.m_number_urls) )
+                         + " URL(s), but " + std::to_string( urls.size() ) + " were passed in." );
+
+  // Parses and decodes the i'th URL, which must be the i'th part of the same multi-part URI
+  const auto decode_part = [&urls, &info]( const size_t i ) -> vector<uint32_t> {
+    EncodedSpectraInfo part_info = get_spectrum_url_info( urls[i] );
+    if( (part_info.m_url_num != i)
+       || (part_info.m_number_urls != info.m_number_urls)
+       || (part_info.m_encode_options != info.m_encode_options)
+       || (part_info.m_crc != info.m_crc) )
+      throw runtime_error( "decode_spectrum_urls: URL " + std::to_string( i )
+                           + " is not the next part of the same multi-part URI." );
+
+    return spectrum_decode_not_first_url_data( part_info );
+  };//decode_part lambda
   
   vector<UrlSpectrum> spec_infos = spectrum_decode_first_url( info.m_data, info );
   
@@ -2073,8 +2116,12 @@ std::vector<UrlSpectrum> decode_spectrum_urls( vector<string> urls )
     UrlSpectrum &spec = spec_infos[0];
     for( size_t i = 1; i < urls.size(); ++i )
     {
-      const vector<uint32_t> more_bytes = spectrum_decode_not_first_url( urls[i] );
+      const vector<uint32_t> more_bytes = decode_part( i );
       spec.m_channel_data.insert( end(spec.m_channel_data), begin(more_bytes), end(more_bytes) );
+
+      // A serialized blob is at most ~165 kB; dont let crafted parts use excessive memory
+      if( spec.m_channel_data.size() > 1024*1024 )
+        throw runtime_error( "decode_spectrum_urls: wavelet data too large." );
     }
 
     // Reconstruct the serialized wavelet blob from the uint32_t byte storage
@@ -2087,16 +2134,13 @@ std::vector<UrlSpectrum> decode_spectrum_urls( vector<string> urls )
 
     spec.m_channel_data.resize( recon.size() );
     for( size_t i = 0; i < recon.size(); ++i )
-    {
-      float v = recon[i];
-      spec.m_channel_data[i] = static_cast<uint32_t>( (v < 0.0f) ? 0.0f : (v + 0.5f) );
-    }
+      spec.m_channel_data[i] = lossy_value_to_count( recon[i] );
   }else
   {
     UrlSpectrum &spec = spec_infos[0];
     for( size_t i = 1; i < urls.size(); ++i )
     {
-      const vector<uint32_t> more_counts = spectrum_decode_not_first_url( urls[i] );
+      const vector<uint32_t> more_counts = decode_part( i );
       spec.m_channel_data.insert( end(spec.m_channel_data), begin(more_counts), end(more_counts) );
     }
 

@@ -8,28 +8,36 @@ import gov.sandia.specutils.internal.Native;
  * Mapping between gamma channel indices and energies (keV). Wraps the C
  * {@code SpecUtils::EnergyCalibration} object.
  *
- * <p>An EnergyCalibration can be in one of three states internally:
+ * <p>An EnergyCalibration is in one of two states internally:
  * <ol>
  *   <li><b>Raw-owned</b>: created via {@link #EnergyCalibration()} and
  *       configured via {@code setPolynomial} / {@code setFullRangeFraction}
  *       / {@code setLowerChannelEnergy}. {@link #close()} destroys the
  *       underlying {@code SpecUtils_EnergyCal}.</li>
  *   <li><b>Counted-ref-owned</b>: obtained via
- *       {@link Measurement#energyCalibrationRef()} or by promoting a
- *       raw-owned calibration via {@link #toCountedRef()}. {@link #close()}
- *       decrements the shared_ptr.</li>
- *   <li><b>Borrowed</b>: obtained via
- *       {@link Measurement#energyCalibration()} — the owning Measurement
- *       holds the lifetime and {@link #close()} is a no-op.</li>
+ *       {@link Measurement#energyCalibration()} /
+ *       {@link Measurement#energyCalibrationRef()}, or by promoting a
+ *       raw-owned calibration via {@link #toCountedRef()}. The wrapper holds
+ *       its own reference to the (shared) calibration, so it stays valid even
+ *       if the Measurement it came from changes calibration or is closed.
+ *       {@link #close()} releases that reference. The calibration can no
+ *       longer be modified, since other objects may share it.</li>
  * </ol>
  *
  * Read methods ({@link #type()}, {@link #coefficients()}, etc.) work on
- * all three.
+ * both. The channel/energy queries ({@link #channelForEnergy},
+ * {@link #energyForChannel}, {@link #lowerEnergy}, {@link #upperEnergy})
+ * throw {@link SpecUtilsException} if no calibration is set, or (for
+ * lower-channel-edge calibrations) if the input is outside the calibrated
+ * range.
  *
  * <p>To attach this calibration to a {@link Measurement}, call
  * {@link #toCountedRef()} to promote to a shared_ptr, then pass it to
  * {@link Measurement#setEnergyCalibration(EnergyCalibration)} or
  * {@link SpecFile#setMeasurementEnergyCalibration(EnergyCalibration, Measurement)}.
+ *
+ * <p>Instances are thread-safe; each method holds this object's lock while it
+ * uses the native object.
  */
 public final class EnergyCalibration implements AutoCloseable {
 
@@ -47,7 +55,10 @@ public final class EnergyCalibration implements AutoCloseable {
 
     private boolean ownsRaw;
     private boolean ownsCountedRef;
-    private final Registration cleanerRegistration;
+
+    // Re-registered whenever what this wrapper owns changes (see toCountedRef), so the safety-net
+    // cleaner always frees exactly what the wrapper owns at the time it is collected.
+    private Registration cleanerRegistration;
 
     // The Object the cleaner watches — once this wrapper becomes unreachable,
     // the cleaner fires. We capture handles into final locals so the lambda
@@ -76,6 +87,25 @@ public final class EnergyCalibration implements AutoCloseable {
         this.cleanerRegistration = registerCleaner();
     }
 
+    /**
+     * Internal: wraps a counted reference this wrapper takes ownership of.
+     * The reference is released if wrapping fails.
+     */
+    static EnergyCalibration fromCountedRef(long countedRefHandle) {
+        final long rh;
+        try {
+            rh = Native.energyCalPtrFromRef(countedRefHandle);
+        } catch (RuntimeException e) {
+            Native.countedRefEnergyCalDestroy(countedRefHandle);
+            throw e;
+        }
+        if (rh == 0L) {
+            Native.countedRefEnergyCalDestroy(countedRefHandle);
+            throw new SpecUtilsException("energyCalPtrFromRef returned null");
+        }
+        return new EnergyCalibration(rh, countedRefHandle, false, true);
+    }
+
     private Registration registerCleaner() {
         final long rh = this.rawHandle;
         final long crh = this.countedRefHandle;
@@ -94,7 +124,8 @@ public final class EnergyCalibration implements AutoCloseable {
     /**
      * Promotes a raw-owned EnergyCalibration to a counted-ref form (a
      * {@code std::shared_ptr}). After this call the wrapper manages a
-     * counted ref; {@link #close()} decrements the shared_ptr.
+     * counted ref; {@link #close()} decrements the shared_ptr, and the
+     * calibration can no longer be modified.
      *
      * <p>Required before passing to {@link Measurement#setEnergyCalibration}.
      */
@@ -106,112 +137,118 @@ public final class EnergyCalibration implements AutoCloseable {
         if (!ownsRaw) {
             throw new SpecUtilsException("toCountedRef requires owned raw EnergyCal");
         }
-        long crh = Native.energyCalMakeCountedRef(rawHandle);
+        final long crh = Native.energyCalMakeCountedRef(rawHandle);
         if (crh == 0L) {
             throw new SpecUtilsException("energyCalMakeCountedRef returned null");
         }
-        // After make_counted_ref, the counted ref manages the raw EnergyCal.
-        // We still track rawHandle for read access but no longer own it.
+        // The counted ref now owns the raw EnergyCal: we keep rawHandle for read access, but no
+        // longer own it, so the safety-net cleaner must release the counted ref instead.
+        final Registration oldRegistration = cleanerRegistration;
         this.countedRefHandle = crh;
         this.ownsRaw = false;
         this.ownsCountedRef = true;
         // Re-derive the raw pointer from the ref — in the current C API it
         // is the same pointer, but this keeps the invariant explicit.
         this.rawHandle = Native.energyCalPtrFromRef(crh);
+        this.cleanerRegistration = registerCleaner();
+        oldRegistration.deregister();
     }
 
-    public EnergyCalType type() {
+    public synchronized EnergyCalType type() {
         throwIfClosed();
-        return EnergyCalType.fromOrdinal(Native.energyCalType(rawHandle));
+        return NativeEnums.fromNative(EnergyCalType.class, Native.energyCalType(rawHandle));
     }
 
-    public boolean valid() {
+    public synchronized boolean valid() {
         throwIfClosed();
         return Native.energyCalValid(rawHandle);
     }
 
-    public int numberCoefficients() {
+    public synchronized int numberCoefficients() {
         throwIfClosed();
         return Native.energyCalNumberCoefficients(rawHandle);
     }
 
-    public float[] coefficients() {
+    public synchronized float[] coefficients() {
         throwIfClosed();
         return Native.energyCalCoefficients(rawHandle);
     }
 
-    public int numberDeviationPairs() {
+    public synchronized int numberDeviationPairs() {
         throwIfClosed();
         return Native.energyCalNumberDeviationPairs(rawHandle);
     }
 
-    public float deviationEnergy(int pairIndex) {
+    public synchronized float deviationEnergy(int pairIndex) {
         throwIfClosed();
         return Native.energyCalDeviationEnergy(rawHandle, pairIndex);
     }
 
-    public float deviationOffset(int pairIndex) {
+    public synchronized float deviationOffset(int pairIndex) {
         throwIfClosed();
         return Native.energyCalDeviationOffset(rawHandle, pairIndex);
     }
 
-    public int numberChannels() {
+    public synchronized int numberChannels() {
         throwIfClosed();
         return Native.energyCalNumberChannels(rawHandle);
     }
 
-    public float[] channelEnergies() {
+    /** @return the lower energy of each channel, plus the upper energy of the last channel; empty if unset. */
+    public synchronized float[] channelEnergies() {
         throwIfClosed();
         return Native.energyCalChannelEnergies(rawHandle);
     }
 
-    /** @param devPairs flat array of [e0, off0, e1, off1, ...]; may be null. */
-    public void setPolynomial(int numChannels, float[] coeffs, float[] devPairs) {
+    /**
+     * @param devPairs flat array of [e0, off0, e1, off1, ...] (must have an
+     *                 even length); may be null.
+     */
+    public synchronized void setPolynomial(int numChannels, float[] coeffs, float[] devPairs) {
         throwIfClosed();
-        if (!ownsRaw) {
-            throw new SpecUtilsException("setPolynomial requires owned raw EnergyCal");
-        }
+        throwIfNotModifiable("setPolynomial");
         if (!Native.energyCalSetPolynomial(rawHandle, numChannels, coeffs, devPairs)) {
             throw new SpecUtilsException("energyCalSetPolynomial failed (invalid input)");
         }
     }
 
-    public void setFullRangeFraction(int numChannels, float[] coeffs, float[] devPairs) {
+    /** @param devPairs see {@link #setPolynomial}. */
+    public synchronized void setFullRangeFraction(int numChannels, float[] coeffs, float[] devPairs) {
         throwIfClosed();
-        if (!ownsRaw) {
-            throw new SpecUtilsException("setFullRangeFraction requires owned raw EnergyCal");
-        }
+        throwIfNotModifiable("setFullRangeFraction");
         if (!Native.energyCalSetFullRangeFraction(rawHandle, numChannels, coeffs, devPairs)) {
             throw new SpecUtilsException("energyCalSetFullRangeFraction failed");
         }
     }
 
-    public void setLowerChannelEnergy(int numChannels, float[] channelEnergies) {
+    public synchronized void setLowerChannelEnergy(int numChannels, float[] channelEnergies) {
         throwIfClosed();
-        if (!ownsRaw) {
-            throw new SpecUtilsException("setLowerChannelEnergy requires owned raw EnergyCal");
-        }
+        throwIfNotModifiable("setLowerChannelEnergy");
         if (!Native.energyCalSetLowerChannelEnergy(rawHandle, numChannels, channelEnergies)) {
             throw new SpecUtilsException("energyCalSetLowerChannelEnergy failed");
         }
     }
 
-    public double channelForEnergy(double energy) {
+    /** @throws SpecUtilsException if no calibration is set, or the energy is out of range. */
+    public synchronized double channelForEnergy(double energy) {
         throwIfClosed();
         return Native.energyCalChannelForEnergy(rawHandle, energy);
     }
 
-    public double energyForChannel(double channel) {
+    /** @throws SpecUtilsException if no calibration is set, or the channel is out of range. */
+    public synchronized double energyForChannel(double channel) {
         throwIfClosed();
         return Native.energyCalEnergyForChannel(rawHandle, channel);
     }
 
-    public float lowerEnergy() {
+    /** @throws SpecUtilsException if no calibration is set. */
+    public synchronized float lowerEnergy() {
         throwIfClosed();
         return Native.energyCalLowerEnergy(rawHandle);
     }
 
-    public float upperEnergy() {
+    /** @throws SpecUtilsException if no calibration is set. */
+    public synchronized float upperEnergy() {
         throwIfClosed();
         return Native.energyCalUpperEnergy(rawHandle);
     }
@@ -234,9 +271,17 @@ public final class EnergyCalibration implements AutoCloseable {
         ownsCountedRef = false;
     }
 
-    private void throwIfClosed() {
+    /** Caller must hold this object's lock. */
+    void throwIfClosed() {
         if (rawHandle == 0L) {
             throw new IllegalStateException("EnergyCalibration has been closed");
+        }
+    }
+
+    private void throwIfNotModifiable(String what) {
+        if (!ownsRaw) {
+            throw new SpecUtilsException(what + " requires an owned raw EnergyCalibration"
+                + " (a counted-ref calibration may be shared, so can not be modified)");
         }
     }
 }

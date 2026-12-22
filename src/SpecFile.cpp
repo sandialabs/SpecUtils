@@ -1874,7 +1874,8 @@ size_t SpecFile::do_channel_data_xform( const size_t nchannels,
 size_t SpecFile::combine_gamma_channels( const size_t ncombine,
                                                 const size_t nchannels )
 {
-  if( ((nchannels % ncombine) != 0) || !nchannels || !ncombine )
+  // Check for zero before the modulo, to avoid dividing by zero
+  if( !ncombine || !nchannels || ((nchannels % ncombine) != 0) )
     throw runtime_error( "SpecFile::combine_gamma_channels(): invalid input" );
   
   try
@@ -2281,6 +2282,31 @@ void SpecFile::add_measurement( std::shared_ptr<Measurement> meas,
       std::shared_ptr<Measurement> &meas = measurements_[measn];
       sample_to_measurements_[meas->sample_number_].push_back( measn );
     }
+    
+    // Keep the properties flags that `meas` may invalidate correct (cleanup_after_load() would
+    //  recompute them all); e.g., sum_measurements() relies on kHasCommonBinning.
+    properties_flags_ |= (meas->derived_data_properties_ ? kDerivedDataMeasurements
+                                                          : kNonDerivedDataMeasurements);
+    
+    if( meas->gamma_counts_ && !meas->gamma_counts_->empty() )
+    {
+      // If a flag is set, all other gamma measurements agree, so we only need to compare to one
+      for( const std::shared_ptr<Measurement> &m : measurements_ )
+      {
+        if( (m == meas) || !m->gamma_counts_ || m->gamma_counts_->empty() )
+          continue;
+        
+        if( m->gamma_counts_->size() != meas->gamma_counts_->size() )
+          properties_flags_ &= ~kAllSpectraSameNumberChannels;
+        
+        const std::shared_ptr<const EnergyCalibration> &lhs_cal = m->energy_calibration_;
+        const std::shared_ptr<const EnergyCalibration> &rhs_cal = meas->energy_calibration_;
+        if( (lhs_cal != rhs_cal) && (!lhs_cal || !rhs_cal || ((*lhs_cal) != (*rhs_cal))) )
+          properties_flags_ &= ~kHasCommonBinning;
+        
+        break;
+      }//for( const std::shared_ptr<Measurement> &m : measurements_ )
+    }//if( meas has gamma counts )
   }//if( doCleanup ) / else
   
   modified_ = modifiedSinceDecode_ = true;
@@ -2670,15 +2696,15 @@ void SpecFile::change_sample_numbers( const vector<pair<int,int>> &from_to_sampl
   
   for( size_t i = 1; i < measurements_.size(); ++i )
   {
-    if( is_special(measurements_[i-1]->start_time_)
-       || is_special(measurements_[i]->start_time_) )
-      continue;
-    
-    if( measurements_[i-1]->start_time_ > measurements_[i]->start_time_ )
-      properties_flags_ |= kNotTimeSortedOrder;
-    
+    // The sample/detector order check doesnt need valid times, so is always done; it determines if
+    //  measurement(sample,detector) can use a binary search.
     if( !compare_by_derived_sample_det_time(measurements_[i-1],measurements_[i]) )
       properties_flags_ |= kNotSampleDetectorTimeSorted;
+    
+    if( !is_special(measurements_[i-1]->start_time_)
+       && !is_special(measurements_[i]->start_time_)
+       && (measurements_[i-1]->start_time_ > measurements_[i]->start_time_) )
+      properties_flags_ |= kNotTimeSortedOrder;
     
     if( (properties_flags_ & kNotTimeSortedOrder)
        && (properties_flags_ & kNotSampleDetectorTimeSorted) )
@@ -4571,7 +4597,7 @@ bool SpecFile::load_file( const std::string &filename,
       break;
       
     case ParserType::Json:
-      success = load_xml_scan_data_file(filename);
+      success = load_json_file( filename );
       break;
 
     case ParserType::CaenHexagonGXml:
@@ -4585,7 +4611,7 @@ bool SpecFile::load_file( const std::string &filename,
 #endif
       
     case ParserType::MicroRaider:
-      success = load_json_file( filename );
+      success = load_micro_raider_file( filename );
     break;
       
     case ParserType::RadiaCode:
@@ -4934,8 +4960,11 @@ bool comp_by_start_time_source( const std::shared_ptr<Measurement> &lhs,
   if( left == right )
     return (lhs->source_type() < rhs->source_type());
   
-  if( is_special(left) && !is_special(right) )
-    return true;
+  // Special (e.g., unset) times sort before all others; this must be checked in both directions
+  //  to be a strict weak ordering (e.g., pre-1970 times are less than the zero special time).
+  const bool left_special = is_special(left), right_special = is_special(right);
+  if( left_special != right_special )
+    return left_special;
   
   return (left < right);
 }
@@ -5785,15 +5814,15 @@ void SpecFile::cleanup_after_load( const unsigned int flags )
       
       for( size_t i = 1; i < measurements_.size(); ++i )
       {
-        if( is_special(measurements_[i-1]->start_time_)
-           || is_special(measurements_[i]->start_time_) )
-          continue;
-        
-        if( measurements_[i-1]->start_time_ > measurements_[i]->start_time_ )
-          properties_flags_ |= kNotTimeSortedOrder;
-        
+        // The sample/detector order check doesnt need valid times, so is always done; it
+        //  determines if measurement(sample,detector) can use a binary search.
         if( !compare_by_derived_sample_det_time(measurements_[i-1],measurements_[i]) )
           properties_flags_ |= kNotSampleDetectorTimeSorted;
+        
+        if( !is_special(measurements_[i-1]->start_time_)
+           && !is_special(measurements_[i]->start_time_)
+           && (measurements_[i-1]->start_time_ > measurements_[i]->start_time_) )
+          properties_flags_ |= kNotTimeSortedOrder;
       }//for( size_t i = 1; i < measurements_.size(); ++i )
     }else
     {
@@ -7774,6 +7803,8 @@ size_t SpecFile::set_energy_calibration( const std::shared_ptr<const EnergyCalib
   
 void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
 {
+  std::unique_lock<std::recursive_mutex> scoped_lock( mutex_ );
+  
   const std::streampos start_pos = infile.tellg();
  
   try
@@ -7827,7 +7858,11 @@ void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
       
       // The calibration may not be for the correct number of channels, for files that have detectors
       //  with different num channels; we'll check for this here and fix the calibration up for this
-      //  case.
+      //  case.  `cal` is for `fewest_num_channel` channels, and may be shared by multiple entries,
+      //  so is not modified; other channel counts get their own calibration object.
+      map<size_t,shared_ptr<EnergyCalibration>> nchan_to_cal;
+      nchan_to_cal[fewest_num_channel] = cal;
+      
       for( auto &name_nchan_cal : det_to_cal )
       {
         const string &meas_det_name = name_nchan_cal.first.first;
@@ -7836,9 +7871,10 @@ void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
         if( !name.empty() && (meas_det_name != name) )
           continue;
         
-        // If we already have the right number of channels, we dont need to do anything
-        //  and can set the energy calibration here
-        if( nchan != fewest_num_channel )
+        shared_ptr<EnergyCalibration> &nchan_cal = nchan_to_cal[nchan];
+        
+        // If we dont already have a calibration with the right number of channels, make one
+        if( !nchan_cal )
         {
           try
           {
@@ -7846,11 +7882,13 @@ void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
             {
               case SpecUtils::EnergyCalType::Polynomial:
               case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-                cal->set_polynomial( nchan, cal->coefficients(), cal->deviation_pairs() );
+                nchan_cal = make_shared<EnergyCalibration>();
+                nchan_cal->set_polynomial( nchan, cal->coefficients(), cal->deviation_pairs() );
                 break;
                 
               case SpecUtils::EnergyCalType::FullRangeFraction:
-                cal->set_full_range_fraction( nchan, cal->coefficients(), cal->deviation_pairs() );
+                nchan_cal = make_shared<EnergyCalibration>();
+                nchan_cal->set_full_range_fraction( nchan, cal->coefficients(), cal->deviation_pairs() );
                 break;
                 
               case SpecUtils::EnergyCalType::LowerChannelEdge:
@@ -7859,8 +7897,9 @@ void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
                 if( !infile.seekg( calp_pos, ios::beg ) )
                   throw runtime_error( "Failed to seek the input CALp file stream." );
                 
-                cal = SpecUtils::energy_cal_from_CALp_file( infile, nchan, name );
-                if( !cal )
+                string reread_name;
+                nchan_cal = SpecUtils::energy_cal_from_CALp_file( infile, nchan, reread_name );
+                if( !nchan_cal )
                   throw runtime_error( "CALp file is incompatible with detector '" + name + "'"
                                       " having " + std::to_string(nchan) + " channels." );
                 break;
@@ -7875,11 +7914,11 @@ void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
             throw runtime_error( "Failed to adjust the number of channels in the CALp file"
                                 " to what detector '" + name + "' required: " + string(e.what()) );
           }//try / catch
-        }//if( nchan != fewest_num_channel )
+        }//if( !nchan_cal )
         
-        assert( cal && cal->valid() && (cal->num_channels() == nchan) );
+        assert( nchan_cal && nchan_cal->valid() && (nchan_cal->num_channels() == nchan) );
         
-        name_nchan_cal.second = cal;
+        name_nchan_cal.second = nchan_cal;
       }//for( const auto &name_nchan_cal : det_to_cal )
     }//while( infile.good() )
     
@@ -7917,6 +7956,31 @@ void SpecFile::set_energy_calibration_from_CALp_file( std::istream &infile )
       
       m->set_energy_calibration( cal );
     }//for( const auto &m : measurements_ )
+    
+    // Detectors may now have different calibrations, in which case we need to unset
+    //  kHasCommonBinning (like the other calibration setters), or sum_measurements() would add
+    //  together channels of different energies.
+    if( properties_flags_ & kHasCommonBinning )
+    {
+      shared_ptr<const EnergyCalibration> common_cal;
+      for( const auto &m : measurements_ )
+      {
+        if( !m->gamma_counts_ || m->gamma_counts_->empty() )
+          continue;
+        
+        const shared_ptr<const EnergyCalibration> &cal = m->energy_calibration_;
+        if( !common_cal )
+          common_cal = cal;
+        
+        if( (cal != common_cal) && (!cal || !common_cal || ((*cal) != (*common_cal))) )
+        {
+          properties_flags_ &= ~kHasCommonBinning;
+          break;
+        }
+      }//for( const auto &m : measurements_ )
+    }//if( properties_flags_ & kHasCommonBinning )
+    
+    modified_ = modifiedSinceDecode_ = true;
   }catch( std::exception &e )
   {
     // Set the input file back to the original position
@@ -8284,7 +8348,7 @@ std::shared_ptr<Measurement> SpecFile::sum_measurements( const std::set<int> &sa
         if( dataH->dose_rate_ >= 0.0f )
           dataH->dose_rate_ += meas->dose_rate_;
         else
-          dataH->dose_rate_ += meas->dose_rate_;
+          dataH->dose_rate_ = meas->dose_rate_; //replace the -1 "invalid" sentinel
       }//if( meas->dose_rate_ >= 0.0f )
       
       // Sum exposure rate, if valid
@@ -8293,7 +8357,7 @@ std::shared_ptr<Measurement> SpecFile::sum_measurements( const std::set<int> &sa
         if( dataH->exposure_rate_ >= 0.0f )
           dataH->exposure_rate_ += meas->exposure_rate_;
         else
-          dataH->exposure_rate_ += meas->exposure_rate_;
+          dataH->exposure_rate_ = meas->exposure_rate_; //replace the -1 "invalid" sentinel
       }//if( meas->dose_rate_ >= 0.0f )
       
       if( meas->pcf_tag_ != '\0' )
@@ -8831,7 +8895,8 @@ size_t SpecFile::keep_n_bin_spectra_only( size_t nbin )
   }else
   {
     const int nthread = SpecUtilsAsync::num_logical_cpu_cores();
-    const size_t meas_per_thread = nstart / nthread;
+    // At least one measurement per thread, for when there are more cores than measurements
+    const size_t meas_per_thread = std::max( size_t(1), nstart / static_cast<size_t>(nthread) );
 
     SpecUtilsAsync::ThreadPool threadpool;
 //    vector<KeepNBinSpectraStruct> workers;
@@ -9132,6 +9197,7 @@ void SpecFile::reset()
   modified_ = modifiedSinceDecode_ = false;
   component_versions_.clear();
   detectors_analysis_.reset();
+  multimedia_data_.clear();
 }//void SpecFile::reset()
 
   

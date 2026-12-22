@@ -2,8 +2,10 @@ package gov.sandia.specutils;
 
 /**
  * What the Measurement represents (background, foreground, calibration
- * source, etc.). Ordinal order MUST match {@code SpecUtils_SourceType} in
- * {@code SpecUtils_c.h}.
+ * source, etc.).
+ * Each constant corresponds, by name, to an enumerator of the C enum
+ * {@code SpecUtils_SourceType} in {@code SpecUtils_c.h}; values are looked up from the native
+ * library, so the order here does not need to match the C enum.
  */
 public enum SourceType {
     IntrinsicActivity,

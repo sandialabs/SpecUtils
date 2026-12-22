@@ -847,10 +847,8 @@ TEST_CASE( "polynomial_binning rejects invalid channel energies" )
     CHECK( (*binning)[1023] == 3066.0f );
   }
 
-  // The case the post-deviation-pair sweep exists to catch: `apply_deviation_pair()` early-returns
-  // when every energy is above the last spline node, skipping its own checks, and the in-loop
-  // check is skipped whenever `dev_pairs` is non-empty - so without the sweep this decreasing
-  // calibration would come back unvalidated.
+  // A decreasing calibration must be rejected, even when every energy is above the last deviation
+  // pair (the in-loop check is skipped whenever `dev_pairs` is non-empty).
   CHECK_THROWS( polynomial_binning(
       {1000.0f, -1.0f}, 64, {{1.0f, 0.0f}, {2.0f, 0.0f}}) );
 }

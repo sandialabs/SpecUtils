@@ -59,6 +59,7 @@ set(EXPORTED_FUNCTIONS
   "_SpecUtils_SpecFile_gamma_count_sum"
   "_SpecUtils_SpecFile_neutron_counts_sum"
   "_SpecUtils_SpecFile_filename"
+  "_SpecUtils_SpecFile_set_filename"
   "_SpecUtils_SpecFile_uuid"
   "_SpecUtils_SpecFile_manufacturer"
   "_SpecUtils_SpecFile_instrument_model"

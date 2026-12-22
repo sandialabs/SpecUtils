@@ -510,6 +510,14 @@ double EnergyCalibration::energy_for_channel( const double channel ) const
       if( channel < 0 )
         throw runtime_error( "EnergyCalibration::energy_for_channel: channel below zero" );
       
+      // Check the range before casting to size_t, as casting NaN, or a value too large for
+      //  size_t, is undefined behavior.
+      if( std::isnan(channel) )
+        throw runtime_error( "EnergyCalibration::energy_for_channel: channel is NaN" );
+      
+      if( channel > static_cast<double>(energies.size() - 1) )
+        throw runtime_error( "EnergyCalibration::energy_for_channel: channel to large" );
+      
       const size_t chan = static_cast<size_t>( channel );
       if( (chan >= energies.size()) || (((chan+1) == energies.size()) && (chan != channel)) )
         throw runtime_error( "EnergyCalibration::energy_for_channel: channel to large" );
@@ -935,7 +943,7 @@ std::shared_ptr< const std::vector<float> > polynomial_binning( const vector<flo
     return answer;
 
   // `apply_deviation_pair` checks the corrected energies itself, but it has early-return paths
-  //  (an empty spline, or every energy above the last spline node) that skip those checks - and
+  //  (e.g., an empty spline) that skip those checks - and
   //  the loop above skipped its own check because `dev_pairs` is non-empty.  So re-check here.
   const auto corrected = apply_deviation_pair( *answer, dev_pairs );
   for( size_t i = 0; i < corrected->size(); ++i )
@@ -1110,9 +1118,9 @@ shared_ptr<const vector<float>> apply_deviation_pair( const vector<float> &binni
     return energy < node.x;
   };
   
+  // Note: if every energy is above the last spline node, `spline_pos` will be `end(spline)`, and
+  //  the loop below adds the last node's offset, consistent with #eval_cubic_spline.
   auto spline_pos = std::upper_bound( begin(spline), end(spline), ex[0], lessThanUB );
-  if( spline_pos == end(spline) )
-    return answer;
   
   for( size_t i = 0; i < ex.size(); ++i )
   {
@@ -1639,9 +1647,11 @@ double find_fullrangefraction_channel( const double energy,
       const double root_1 = (-b + sqrt(sqrtarg))/(2.0f*c);
       const double root_2 = (-b - sqrt(sqrtarg))/(2.0f*c);
 
-      // Check of one of the answers is in the expected range.
-      const bool root_1_valid = (root_1 >= 0.0 && root_1 <= static_cast<double>(nbin + 1));
-      const bool root_2_valid = (root_2 >= 0.0 && root_2 <= static_cast<double>(nbin + 1));
+      // Check of one of the answers is in the expected range; the roots are full-range fractions,
+      //  so channels [0, nbin+1] correspond to [0, (nbin+1)/nbin].
+      const double max_frac = static_cast<double>(nbin + 1) / static_cast<double>(nbin);
+      const bool root_1_valid = (root_1 >= 0.0 && root_1 <= max_frac);
+      const bool root_2_valid = (root_2 >= 0.0 && root_2 <= max_frac);
 
       // Preffer to return the answer within the defined bin range if only one of them is
       if( root_1_valid != root_2_valid )

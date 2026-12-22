@@ -53,13 +53,16 @@ static_assert( SpecUtils_D3_SUPPORT_FILE_STATIC,
 #include <sstream>
 #include <cctype>
 #include <cstring>
+#include <exception>
 
 #include <nanobind/nanobind.h>
 
 #include <datetime.h>  // compile with -I/path/to/python/include
 #include <nanobind/stl/set.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/chrono.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 #include <nanobind/stl/shared_ptr.h>
 
 
@@ -70,119 +73,157 @@ using namespace py::literals;
 namespace
 {
   //Begin structs to help convert between c++ and python
-  
-  inline bool is_stack_unwinding() {
-#if __cplusplus >= 201703L
-    // C++17 and later (plural, counts exceptions)
-    return std::uncaught_exceptions() > 0;
-#else
-    // C++11 / C++14 (singular, boolean)
-    return std::uncaught_exception();
-#endif
-  }
 
-  /** Class to wrap a output python stream, so that we can use it as a c++ streambuf
+  /** Class to wrap a output python stream, so that we can use it as a c++ streambuf.
+
+   An error writing to the Python stream (e.g., its `write` raising OSError) can not usefully be
+   thrown out of this streambuf, since std::ostream swallows exceptions from its streambuf.  So
+   instead the first error is saved, nothing further is written, and `finish()` rethrows it.
+   Binding functions must call `finish()` once the C++ writer returns, so the tail of the output
+   (which, as the writers do not flush, is still in our buffer) reaches Python, and any error is
+   raised in Python, before they report success.
    */
-  class OutputStreambuf : public std::streambuf {
-    public:
-    OutputStreambuf(py::object python_stream) 
-        : python_stream(python_stream) {
-        // Check for required methods
-        if (!hasattr(python_stream, "write")) {
-            throw std::runtime_error("Python stream has no 'write' method");
-        }
-        if (!hasattr(python_stream, "flush")) {
-            throw std::runtime_error("Python stream has no 'flush' method");
-        }
-        
-        buffer_.resize(buffer_size);
-        setp(&buffer_.front(), &buffer_.front() + buffer_size);
+  class OutputStreambuf : public std::streambuf
+  {
+  public:
+    explicit OutputStreambuf( py::object python_stream )
+      : python_stream_( python_stream ),
+        buffer_( buffer_size )
+    {
+      if( !py::hasattr( python_stream_, "write" ) )
+        throw std::runtime_error( "Python stream has no 'write' method" );
+      if( !py::hasattr( python_stream_, "flush" ) )
+        throw std::runtime_error( "Python stream has no 'flush' method" );
+
+      setp( buffer_.data(), buffer_.data() + buffer_.size() );
     }
 
-    ~OutputStreambuf() override {
-      // We use a try-catch here to ensure no exceptions escape the destructor
-        try {
-            sync();
-        } catch (...) {
-            // If we are already unwinding, we must not throw.
-            // If we are not unwinding, swallowing the exception is still safer 
-            // than crashing, though logging it to stderr would be ideal.
-        }
+    ~OutputStreambuf() override
+    {
+      // Normally `finish()` has already written everything; this is only a fallback for when the
+      //  C++ writer threw, so `sync()` never throws, and any error is dropped.
+      sync();
     }
 
-    int overflow(int c) override {
-        if (sync() == -1) {
-            return EOF;
+    /** Writes any buffered output to the Python stream and flushes it, then rethrows the first
+     error encountered while writing, if there was one.
+     */
+    void finish()
+    {
+      if( (sync() == 0) && !error_ )
+      {
+        try
+        {
+          // Text streams: a UTF-8 sequence left incomplete at the end of the output is an error.
+          if( text_decoder_.is_valid() )
+            write_text( text_decoder_.attr("decode")( py::bytes( "", 0 ), true ) );
+
+          python_stream_.attr("flush")();
+        }catch( ... )
+        {
+          save_error();
         }
+      }//if( no error yet )
 
-        if (c != EOF) {
-            *pptr() = c;
-            pbump(1);
-        }
+      if( error_ )
+        std::rethrow_exception( error_ );
+    }//void finish()
 
-        return c;
-    }
+  protected:
+    int_type overflow( int_type c ) override
+    {
+      if( sync() == -1 )
+        return traits_type::eof();
 
-    int sync() override {
+      if( !traits_type::eq_int_type( c, traits_type::eof() ) )
+      {
+        *pptr() = traits_type::to_char_type( c );
+        pbump( 1 );
+      }
+
+      return traits_type::not_eof( c );
+    }//overflow(...)
+
+    int sync() override
+    {
+      if( error_ )
+        return -1;
+
       const std::ptrdiff_t n = pptr() - pbase();
       if( n <= 0 )
-       return 0;
-            
-      py::bytes data(pbase(), n);
+        return 0;
 
-      try {
-        // Try writing bytes directly (for Binary Streams)
-        python_stream.attr("write")(data);
-      }catch( const py::python_error &e ) {
-        // Catch generic python_error and check if it is a TypeError
-        // (which happens if writing bytes to a text stream)
-        if (e.matches(PyExc_TypeError)) {            
-                    // Note: nanobind's python_error constructor fetches/clears 
-                    // the Python error state, so we are clear to try again.
-          try {
-            // Attempt to decode as UTF-8 for text streams.
-            // If 'data' is actual binary (non-UTF8), this throws UnicodeDecodeError
-            py::object text_data = data.attr("decode")("utf-8");
-            python_stream.attr("write")(text_data);
-          }catch (const py::python_error &inner_e) {
-            // Check if it was a decoding error (Binary data -> Text Stream mismatch)
-            if (inner_e.matches(PyExc_UnicodeDecodeError)) {
-                            
-              if (is_stack_unwinding()) {
-                // We are already crashing. Don't throw another exception.
-                // Log to stderr so the developer sees the root cause.
-                std::cerr << "\n[SpecUtils Error] Attempted to write binary data to a text stream during stack unwinding." << std::endl;
-              } else {
-                // Normal execution: Throw a helpful C++ exception 
-                throw std::runtime_error("Stream is in text mode, but data is binary (non-UTF-8). Please open the file in binary mode (e.g., 'wb').");
-              }
-            } else {
-              // Some other error occurred (e.g. disk full), re-throw it
-              throw;
-            }
-          }//try { to write UTF-8 data }catch(){ throw error if we can }
-        } else {
-          // Not a TypeError, so re-throw the original error
-          throw;
-        }
-      }//try{ write to binary stream } catch(){ try write to text stream }
-        
-      // Flush the stream
-      try {
-        python_stream.attr("flush")();
-      } catch (...) {
-        if (!is_stack_unwinding()) 
-          throw;
+      try
+      {
+        write_to_python( py::bytes( pbase(), static_cast<size_t>(n) ) );
+      }catch( ... )
+      {
+        save_error();
+        return -1;
       }
-            
-      setp(pbase(), epptr());  // Reset put pointer
-        
+
+      setp( pbase(), epptr() );  // Reset put pointer
+
       return 0;
     }//int sync() override
 
-    py::object python_stream;
-    static const size_t buffer_size = 4096;  // Adjust buffer size as needed
+  private:
+    /** Writes the data as `bytes`, or, once the stream has rejected `bytes` with a TypeError
+     (i.e., it is a text stream), decodes the data as UTF-8 and writes it as `str`.  An incremental
+     decoder is used, so a multi-byte character split across two buffer-loads is decoded correctly.
+     */
+    void write_to_python( const py::bytes &data )
+    {
+      if( !text_decoder_.is_valid() )
+      {
+        try
+        {
+          python_stream_.attr("write")( data );
+          return;
+        }catch( const py::python_error &e )
+        {
+          if( !e.matches( PyExc_TypeError ) )
+            throw;
+          // Note: nanobind's python_error fetches/clears the Python error state, so we can retry.
+        }
+
+        text_decoder_ = py::module_::import_( "codecs" ).attr( "getincrementaldecoder" )( "utf-8" )();
+      }//if( not yet known to be a text stream )
+
+      write_text( text_decoder_.attr("decode")( data, false ) );
+    }//void write_to_python( const py::bytes &data )
+
+    void write_text( const py::object &text )
+    {
+      if( py::len( text ) )
+        python_stream_.attr("write")( text );
+    }
+
+    /** Saves the exception currently being handled; must be called from within a catch block. */
+    void save_error()
+    {
+      try
+      {
+        throw;
+      }catch( const py::python_error &e )
+      {
+        if( text_decoder_.is_valid() && e.matches( PyExc_UnicodeDecodeError ) )
+          error_ = std::make_exception_ptr( std::runtime_error( "Stream is in text mode, but data is"
+                                  " binary (non-UTF-8). Please open the file in binary mode (e.g., 'wb')." ) );
+        else
+          error_ = std::current_exception();
+      }catch( ... )
+      {
+        error_ = std::current_exception();
+      }
+    }//void save_error()
+
+    static constexpr size_t buffer_size = 4096;
+
+    py::object python_stream_;
     std::vector<char> buffer_;
+    py::object text_decoder_;    //Only set once `python_stream_` is found to be a text stream
+    std::exception_ptr error_;   //The first error writing to `python_stream_`
   };//class OutputStreambuf : public std::streambuf
   
 
@@ -214,12 +255,13 @@ public:
 
   class PythonInputStreambuf : public std::streambuf {
 public:
-  explicit PythonInputStreambuf(py::object python_stream) 
-    : python_stream_(python_stream), 
-      buffer_(buffer_size),
-      read_position_(0),
-      buffer_filled_(0)
+  explicit PythonInputStreambuf(py::object python_stream)
+    : python_stream_(python_stream),
+      buffer_(buffer_size)
   {
+    if( !py::hasattr( python_stream_, "read" ) )
+      throw std::runtime_error( "Python stream has no 'read' method" );
+
     // Set the get buffer
     char *base = &buffer_.front();
     setg(base, base, base);
@@ -233,49 +275,41 @@ protected:
   int_type underflow() override {
     if (gptr() < egptr()) // buffer not exhausted
       return traits_type::to_int_type(*gptr());
-    
+
     // Get more data from Python stream
     py::object pyread = python_stream_.attr("read");
     if (pyread.is_none())
       return traits_type::eof();
-        
+
     // Try to fill our buffer
     py::object py_data = pyread(buffer_size);
-    
+
     // This next line requires the file to be opened binary mode - if in text mode, we would cast to string instead
     py::bytes bytes_data = py::cast<py::bytes>(py_data);
     const char* data = bytes_data.c_str();
-    size_t size = bytes_data.size();
-    
+    const size_t size = bytes_data.size();
+
     if ( !size ){
       return traits_type::eof();
     }
 
-    // Copy to our buffer
-    std::copy(data, data + size, &buffer_.front());
+    // Python streams are duck-typed, and nothing enforces read(n) returning at most n bytes, so
+    //  size the buffer to what was actually returned.  seekoff() relies on the buffer holding
+    //  exactly the not-yet-consumed bytes read from Python, which this preserves.
+    buffer_.assign( data, data + size );
 
     // Set buffer pointers
     char *base = &buffer_.front();
-    setg(base, base, base + bytes_data.size());
+    setg(base, base, base + size);
 
     return traits_type::to_int_type(*gptr());
   }
 
   // Support for seeking
   std::streampos seekpos(std::streampos pos, std::ios_base::openmode which) override {
-    if (which & std::ios_base::in) {
-      py::object pyseek = python_stream_.attr("seek");
-      if (!pyseek.is_none()) {
-        pyseek(pos, 0);
-        
-        // Reset our buffer
-        char *base = &buffer_.front();
-        setg(base, base, base);
-        
-        return pos;
-      }
-    }
-    return -1;
+    // A std::streampos can not be passed to Python (nanobind has no caster for it, so the call
+    //  would throw), so seek using its integer offset.
+    return seekoff( std::streamoff(pos), std::ios_base::beg, which );
   }
 
   std::streampos seekoff(std::streamoff off, std::ios_base::seekdir way,
@@ -373,13 +407,11 @@ protected:
   }
 
 private:
+  static constexpr size_t buffer_size = 4096;  //The number of bytes requested from Python per read
+
   py::object python_stream_;
-  static const size_t buffer_size;
   std::vector<char> buffer_;
-  size_t read_position_;
-  size_t buffer_filled_;
 };//class PythonInputStreambuf
-const size_t PythonInputStreambuf::buffer_size = 4096;
 
 
 /** Class to wrap a python stream, so that we can use it as a c++ istream
@@ -473,6 +505,9 @@ private:
         case SpecUtils::ParserType::AspectSpc: type = "Aspect SPC"; break;
         case SpecUtils::ParserType::Asc: type = "ASC"; break;
         case SpecUtils::ParserType::Mpa: type = "MPA"; break;
+#if( SpecUtils_ENABLE_URI_SPECTRA )
+        case SpecUtils::ParserType::Uri: type = "URI"; break;
+#endif
         case SpecUtils::ParserType::Auto: type = ""; break;
       }//switch( parser_type )
       
@@ -1200,6 +1235,16 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
 
 
 
+  void setEnergyCalibration_wrapper( SpecUtils::Measurement *meas,
+                                     const std::shared_ptr<const SpecUtils::EnergyCalibration> &cal )
+  {
+    // Python can modify an EnergyCalibration in-place (e.g., cal.setPolynomial(...)), so store a
+    //  copy, as otherwise the calibration could later be changed to a different number of channels
+    //  than the Measurement has, leading to out-of-bounds reads.
+    meas->set_energy_calibration( cal ? std::make_shared<const SpecUtils::EnergyCalibration>( *cal ) : cal );
+  }
+
+
   SpecUtils::time_point_t start_time_wrapper( const SpecUtils::Measurement *meas )
   {
     return meas->start_time();
@@ -1263,19 +1308,20 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
     return l;
   }
   
+  // Note: sample (and detector) numbers can be negative, so they must stay `int`.
   py::list sample_numbers_wrapper( const SpecUtils::SpecFile *info )
   {
     py::list l;
-    for( size_t p : info->sample_numbers() )
-    l.append( p );
+    for( const int p : info->sample_numbers() )
+      l.append( p );
     return l;
   }
-  
+
   py::list detector_numbers_wrapper( const SpecUtils::SpecFile *info )
   {
     py::list l;
-    for( size_t p : info->detector_numbers() )
-    l.append( p );
+    for( const int p : info->detector_numbers() )
+      l.append( p );
     return l;
   }
   
@@ -1330,7 +1376,9 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
   {
     OutputStreambuf outputbuf( pystream );
     std::ostream output( &outputbuf );
-    if( !info->write_pcf( output ) )
+    const bool ok = info->write_pcf( output );
+    outputbuf.finish();
+    if( !ok )
       throw std::runtime_error( "Failed to write PCF file." );
   }
   
@@ -1338,7 +1386,9 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
   {
     OutputStreambuf outputbuf( pystream );
     std::ostream output( &outputbuf );
-    if( !info->write_2006_N42( output ) )
+    const bool ok = info->write_2006_N42( output );
+    outputbuf.finish();
+    if( !ok )
       throw std::runtime_error( "Failed to write 2006 N42 file." );
   }
   
@@ -1346,7 +1396,9 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
   {
     OutputStreambuf outputbuf( pystream );
     std::ostream output( &outputbuf );
-    if( !info->write_2012_N42( output ) )
+    const bool ok = info->write_2012_N42( output );
+    outputbuf.finish();
+    if( !ok )
       throw std::runtime_error( "Failed to write 2012 N42 file." );
   }
   
@@ -1354,7 +1406,9 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
   {
     OutputStreambuf outputbuf( pystream );
     std::ostream output( &outputbuf );
-    if( !info->write_csv( output ) )
+    const bool ok = info->write_csv( output );
+    outputbuf.finish();
+    if( !ok )
       throw std::runtime_error( "Failed to write CSV file." );
   }
   
@@ -1362,33 +1416,36 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
   {
     OutputStreambuf outputbuf( pystream );
     std::ostream output( &outputbuf );
-    if( !info->write_txt( output ) )
-      throw std::runtime_error( "Failed to TXT file." );
+    const bool ok = info->write_txt( output );
+    outputbuf.finish();
+    if( !ok )
+      throw std::runtime_error( "Failed to write TXT file." );
   }
   
   void writeIntegerChn_wrapper( const SpecUtils::SpecFile *info,
                                py::object pystream,
                                py::object py_sample_nums,
-                               py::object py_det_names )
+                               py::object py_det_names_or_nums )
   {
     std::vector<std::string> det_names;
-    std::set<int> sample_nums;
+    std::set<int> sample_nums, det_nums;
     
     py::list sn_list = py::cast<py::list>(py_sample_nums);
-    py::list dn_list = py::cast<py::list>(py_det_names);
+    py::list dn_list = py::cast<py::list>(py_det_names_or_nums);
     
-    size_t n = sn_list.size();
+    const size_t n = sn_list.size();
     for( size_t i = 0; i < n; ++i )
-    
       sample_nums.insert( py::cast<int>( sn_list[i] ) );
     
-    n = dn_list.size();
-    for( size_t i = 0; i < n; ++i )
-      det_names.push_back( py::cast<std::string>( dn_list[i] ) );
+    // Detectors may be given by number (as documented), or by name.
+    pyListToSampleNumsOrNames( dn_list, det_names, det_nums );
     
     OutputStreambuf outputbuf( pystream );
     std::ostream output( &outputbuf );
-    if( !info->write_integer_chn( output, sample_nums, det_names ) )
+    const bool ok = det_names.empty() ? info->write_integer_chn( output, sample_nums, det_nums )
+                                      : info->write_integer_chn( output, sample_nums, det_names );
+    outputbuf.finish();
+    if( !ok )
       throw std::runtime_error( "Failed to write Integer CHN file." );
   }
   
@@ -1467,6 +1524,7 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
       info->write( output, sample_nums, det_names, type );
     else
       info->write( output, sample_nums, det_nums, type );
+    outputbuf.finish();
   }
 
   void removeMeasurement_wrapper( SpecUtils::SpecFile *info,
@@ -1575,6 +1633,26 @@ bool loadFromUri_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
   }
 
 
+/** Converts a list of (energy,offset) deviation pairs; each entry may be any two-element sequence
+ (e.g., a tuple or list).  Throws if an entry does not have exactly two numbers.
+ */
+std::vector<std::pair<float,float>> to_dev_pairs( const py::list &py_dev_pairs )
+{
+  std::vector<std::pair<float,float>> dev_pairs;
+  const size_t n = py_dev_pairs.size();
+  for( size_t i = 0; i < n; ++i )
+  {
+    // The std::pair caster checks the length of the sequence (indexing a py::tuple does not).
+    std::pair<float,float> devpair;
+    if( !py::try_cast( py_dev_pairs[i], devpair ) )
+      throw std::invalid_argument( "Deviation pair " + std::to_string(i) + " is not an"
+                                   " (energy, offset) pair of numbers." );
+    dev_pairs.push_back( devpair );
+  }
+  return dev_pairs;
+}//to_dev_pairs(...)
+
+
 std::shared_ptr<SpecUtils::EnergyCalibration> energyCalFromPolynomial_wrapper( const size_t num_channels,
                          py::list py_coefs )
 {
@@ -1599,13 +1677,7 @@ std::shared_ptr<SpecUtils::EnergyCalibration> energyCalFromPolynomial_2_wrapper(
     coefs.push_back( py::cast<float>( py_coefs[i] ) );
 
 
-  std::vector<std::pair<float,float>> dev_pairs;
-  n = py_dev_pairs.size();
-  for( size_t i = 0; i < n; ++i )
-  {
-    auto devpair = py::cast<py::tuple>( py_dev_pairs[i] );
-    dev_pairs.push_back( {py::cast<float>(devpair[0]), py::cast<float>(devpair[1]) } );
-  }
+  const std::vector<std::pair<float,float>> dev_pairs = to_dev_pairs( py_dev_pairs );
 
   auto cal = std::make_shared<SpecUtils::EnergyCalibration>();
   cal->set_polynomial( num_channels, coefs, dev_pairs );
@@ -1634,13 +1706,7 @@ std::shared_ptr<SpecUtils::EnergyCalibration> energyCalFromFullRangeFraction_2_w
   for( size_t i = 0; i < n; ++i )
     coefs.push_back( py::cast<float>( py_coefs[i] ) );
 
-  std::vector<std::pair<float,float>> dev_pairs;
-  n = py_dev_pairs.size();
-  for( size_t i = 0; i < n; ++i )
-  {
-    auto devpair = py::cast<py::tuple>( py_dev_pairs[i] );
-    dev_pairs.push_back( {py::cast<float>(devpair[0]), py::cast<float>(devpair[1]) } );
-  }
+  const std::vector<std::pair<float,float>> dev_pairs = to_dev_pairs( py_dev_pairs );
 
   auto cal = std::make_shared<SpecUtils::EnergyCalibration>();
   cal->set_full_range_fraction( num_channels, coefs, dev_pairs );
@@ -1727,61 +1793,72 @@ bool write_spectrum_data_js_wrapper( py::object pystream,
 {
   OutputStreambuf outputbuf( pystream );
   std::ostream output( &outputbuf );
-  return D3SpectrumExport::write_spectrum_data_js( output, *meas, *options, specID, backgroundID );
+  const bool ok = D3SpectrumExport::write_spectrum_data_js( output, *meas, *options, specID, backgroundID );
+  outputbuf.finish();
+  return ok;
 }
 
+
+/** Converts a Python list like [(meas_0,options_0),(meas_1,options_1),...] to what the D3 export
+ functions take.  Throws if an entry is not a (Measurement, D3SpectrumOptions) pair.
+ */
+vector<pair<const SpecUtils::Measurement *,D3SpectrumExport::D3SpectrumOptions>> to_d3_meas_list( const py::list &meas_list )
+{
+  vector<pair<const SpecUtils::Measurement *,D3SpectrumExport::D3SpectrumOptions>> meass;
+
+  const size_t n = meas_list.size();
+  for( size_t i = 0; i < n; ++i )
+  {
+    // Indexing a py::tuple is not bounds checked, so check the length first.
+    const py::tuple elem = py::cast<py::tuple>( meas_list[i] );
+    if( elem.size() != 2 )
+      throw std::invalid_argument( "Entry " + std::to_string(i) + " is not a (Measurement,"
+                                   " D3SpectrumOptions) pair." );
+    const SpecUtils::Measurement * const meas = py::cast<const SpecUtils::Measurement *>( elem[0] );
+    const D3SpectrumExport::D3SpectrumOptions opts = py::cast<D3SpectrumExport::D3SpectrumOptions>( elem[1] );
+    meass.push_back( std::make_pair(meas,opts) );
+  }
+
+  return meass;
+}//to_d3_meas_list(...)
 
  
 bool write_d3_html_wrapper( py::object pystream,
                             py::list meas_list,
                             D3SpectrumExport::D3SpectrumChartOptions options )
 {
+  const vector<pair<const SpecUtils::Measurement *,D3SpectrumExport::D3SpectrumOptions>> meass
+                                                                  = to_d3_meas_list( meas_list );
+
   OutputStreambuf outputbuf( pystream );
   std::ostream output( &outputbuf );
-    
-  // From python the list would be like: [(meas_0,options_0),(meas_1,options_1),(meas_2,options_2)]
-  
-  vector<pair<const SpecUtils::Measurement *,D3SpectrumExport::D3SpectrumOptions>> meass;
-  
-  size_t n = meas_list.size();
-  for( size_t i = 0; i < n; ++i )
-  {
-    py::tuple elem = py::cast<py::tuple>( meas_list[i] );
-    const SpecUtils::Measurement * meas = py::cast<const SpecUtils::Measurement *>( elem[0] );
-    D3SpectrumExport::D3SpectrumOptions opts = py::cast<D3SpectrumExport::D3SpectrumOptions>( elem[1] );
-    meass.push_back( std::make_pair(meas,opts) );
-  }
-  
-  return D3SpectrumExport::write_d3_html( output, meass, options );
+  const bool ok = D3SpectrumExport::write_d3_html( output, meass, options );
+  outputbuf.finish();
+  return ok;
 }
  
 bool write_and_set_data_for_chart_wrapper( py::object pystream,
                                            const std::string &div_name,
                                            py::list meas_list )
- {
-   OutputStreambuf outputbuf( pystream );
-   std::ostream output( &outputbuf );
-    
-   vector<pair<const SpecUtils::Measurement *,D3SpectrumExport::D3SpectrumOptions>> meass;
-   
-   size_t n = meas_list.size();
-   for( size_t i = 0; i < n; ++i )
-   {
-     py::tuple elem = py::cast<py::tuple>( meas_list[i] );
-     const SpecUtils::Measurement * meas = py::cast<const SpecUtils::Measurement *>( elem[0] );
-     D3SpectrumExport::D3SpectrumOptions opts = py::cast<D3SpectrumExport::D3SpectrumOptions>( elem[1] );
-     meass.push_back( std::make_pair(meas,opts) );
-   }
+{
+  const vector<pair<const SpecUtils::Measurement *,D3SpectrumExport::D3SpectrumOptions>> meass
+                                                                  = to_d3_meas_list( meas_list );
 
-   return write_and_set_data_for_chart( output, div_name, meass );
- }
+  OutputStreambuf outputbuf( pystream );
+  std::ostream output( &outputbuf );
+  const bool ok = write_and_set_data_for_chart( output, div_name, meass );
+  outputbuf.finish();
+  return ok;
+}
 
 
 bool write_html_page_header_wrapper( py::object pystream, const std::string &page_title )
 {
   OutputStreambuf outputbuf( pystream );
   std::ostream output( &outputbuf );
-  return D3SpectrumExport::write_html_page_header( output, page_title );
+  const bool ok = D3SpectrumExport::write_html_page_header( output, page_title );
+  outputbuf.finish();
+  return ok;
 }
 
 
@@ -1792,9 +1869,10 @@ bool write_js_for_chart_wrapper( py::object pystream, const std::string &div_nam
 {
   OutputStreambuf outputbuf( pystream );
   std::ostream output( &outputbuf );
-
-  return D3SpectrumExport::write_js_for_chart( output, div_name, chart_title,
-                                                      x_axis_title, y_axis_title );
+  const bool ok = D3SpectrumExport::write_js_for_chart( output, div_name, chart_title,
+                                                        x_axis_title, y_axis_title );
+  outputbuf.finish();
+  return ok;
 }
 
 
@@ -1805,7 +1883,9 @@ bool write_set_options_for_chart_wrapper( py::object pystream,
 {
   OutputStreambuf outputbuf( pystream );
   std::ostream output( &outputbuf );
-  return write_set_options_for_chart( output, div_name, options );
+  const bool ok = write_set_options_for_chart( output, div_name, options );
+  outputbuf.finish();
+  return ok;
 }
 
 bool write_html_display_options_for_chart_wrapper( py::object pystream,
@@ -1814,7 +1894,9 @@ bool write_html_display_options_for_chart_wrapper( py::object pystream,
 {
   OutputStreambuf outputbuf( pystream );
   std::ostream output( &outputbuf );
-  return write_html_display_options_for_chart( output, div_name, options );
+  const bool ok = write_html_display_options_for_chart( output, div_name, options );
+  outputbuf.finish();
+  return ok;
 }
 
 #endif
@@ -2058,7 +2140,8 @@ py::class_<SpecUtils::EnergyCalibration>(m, "EnergyCalibration")
     "Will only be empty for SpecUtils.EnergyCalType.InvalidEquationType." )
   .def( "channelEnergies", &cal_channel_energies_wrapper,
       "Returns lower channel energies; will have one more entry than the number of channels." )
-  .def( "deviationPairs", &SpecUtils::EnergyCalibration::deviation_pairs, py::rv_policy::reference_internal )
+  .def( "deviationPairs", &SpecUtils::EnergyCalibration::deviation_pairs,
+    "Returns the list of (energy, offset) nonlinear deviation pairs." )
   .def( "numChannels", &SpecUtils::EnergyCalibration::num_channels,
     "Returns the number of channels this energy calibration is for." )
   .def( "channelForEnergy", &SpecUtils::EnergyCalibration::channel_for_energy,
@@ -2156,10 +2239,10 @@ m.def("polynomialCoefToFullRangeFraction",
     .def( "remarks", &measurement_remarks_wrapper )
     .def( "startTime", &start_time_wrapper )
     .def( "calibrationCoeffs", &meas_cal_coefficients_wrapper )
-    .def( "deviationPairs", &SpecUtils::Measurement::deviation_pairs, py::rv_policy::reference )
+    .def( "deviationPairs", &SpecUtils::Measurement::deviation_pairs )
     .def( "channelEnergies", &channel_energies_wrapper )
     .def( "gammaCounts", &gamma_counts_wrapper )
-    .def( "neutronCounts", &SpecUtils::Measurement::neutron_counts, py::rv_policy::reference )
+    .def( "neutronCounts", &SpecUtils::Measurement::neutron_counts )
     .def( "numGammaChannels", &SpecUtils::Measurement::num_gamma_channels )
     .def( "findGammaChannel", &SpecUtils::Measurement::find_gamma_channel )
     .def( "gammaChannelContent", &SpecUtils::Measurement::gamma_channel_content )
@@ -2224,9 +2307,10 @@ m.def("polynomialCoefToFullRangeFraction",
       "If you pass in an empty list, the measurement will be set as not containing neutrons."
       " Live time (in seconds) for the neutron measurement must also be provided; if a value"
       " of zero, or negative is provided, the gamma real-time will be used instead.")
-    .def( "setEnergyCalibration", &SpecUtils::Measurement::set_energy_calibration,
+    .def( "setEnergyCalibration", &setEnergyCalibration_wrapper,
       "Cal"_a,
-      "Sets the energy calibration of this Measurement" )
+      "Sets the energy calibration of this Measurement.\n"
+      "A copy of Cal is used, so later changes to Cal do not affect this Measurement." )
     ;
   }//end Measurement class scope
 
@@ -2259,8 +2343,6 @@ m.def("polynomialCoefToFullRangeFraction",
 */
 
 
-  //disambiguate a few functions that have overloads
-  std::shared_ptr<const SpecUtils::Measurement> (SpecUtils::SpecFile::*meas_fcn_ptr)(size_t) const = &SpecUtils::SpecFile::measurement;
   
   py::class_<SpecUtils::SpecFile>(m, "SpecFile")
   .def(py::init<>())
@@ -2357,7 +2439,7 @@ m.def("polynomialCoefToFullRangeFraction",
         "Indicates if object has been modified since last save." )
   .def( "numMeasurements", &SpecUtils::SpecFile::num_measurements,
         "Returns the number of measurements (sometimes called records) parsed." )
-  .def( "measurement", meas_fcn_ptr, "i"_a,
+  .def( "measurement", &SpecUtils::SpecFile::measurement_at_index, "i"_a,
         "Returns the i'th measurement, where valid values are between 0 and\n"
         "SpecFile.numMeasurements()-1.\n"
         "Throws RuntimeError if i is out of range.",
@@ -2378,7 +2460,7 @@ m.def("polynomialCoefToFullRangeFraction",
   .def( "filename", &SpecUtils::SpecFile::filename, py::rv_policy::copy,
         "Returns the filename of parsed file; if the \"file\" was parsed from a\n"
         "stream, then may be empty unless user specifically set it using \n"
-        "setFilename (not currently implemented for python)." )
+        "setFileName (or loadFileFromStream, which sets it to the pseudo_filename)." )
   .def( "detectorNames", &detector_names_wrapper,
         "Returns a list of names for all detectors found within the parsed file.\n"
         "The list will be in the same order as (and correspond one-to-one with)\n"
@@ -2422,8 +2504,8 @@ m.def("polynomialCoefToFullRangeFraction",
   .def( "numMeasurements", &SpecUtils::SpecFile::num_measurements,
         "Returns the number of measurements (records) parsed from the spectrum file." )
   .def( "detectorType", &SpecUtils::SpecFile::detector_type,
-        "Returns the detector type specified in the spectrum file, or an empty string\n"
-        "if none was specified.  Example values could include: 'HPGe 50%' or 'NaI'.")
+        "Returns the SpecUtils.DetectorType the detector model was identified as, or\n"
+        "SpecUtils.DetectorType.Unknown if it could not be identified." )
   .def( "instrumentType", &SpecUtils::SpecFile::instrument_type, py::rv_policy::copy,
         "Returns the instrument type if specified in (or infered from) the spectrum\n"
         "file, or an empty string otherwise. Example values could include: PortalMonitor,\n"
@@ -2533,7 +2615,8 @@ m.def("polynomialCoefToFullRangeFraction",
         "title (up to 63 characters), detector description, and energy calibration.\n"
         "Energy deviation pairs and neutron counts, as well as any other meta\n"
         "information is not preserved.\n"
-        "SampleNumbers and DetectorNumbers are both lists of integers.\n"
+        "SampleNumbers is a list of integers, and DetectorNumbers a list of detector\n"
+        "numbers (or of detector names).\n"
         "If the measurements contain different energy binnings, one will be chosen\n"
         "and the other measurements rebinned before summing so that energies stay\n"
         "consistent (e.g. not just a bin-by-bin summing).\n"
@@ -2684,8 +2767,9 @@ m.def("polynomialCoefToFullRangeFraction",
         "Title"_a, "Measurement"_a,
         "Sets the title of the specified Measurement." )
   .def( "setNeutronCounts", &SpecUtils::SpecFile::set_contained_neutrons, 
-        "ContainedNeutrons"_a, "Counts"_a, "Measurement"_a, "LiveTime"_a
-        "Sets the title of the specified Measurement." )
+        "ContainedNeutrons"_a, "Counts"_a, "Measurement"_a, "LiveTime"_a,
+        "Sets whether the specified Measurement contained neutrons, and if so, its total neutron\n"
+        "counts and the neutron live time (if zero or negative, the gamma real time is used)." )
   ;
 
 

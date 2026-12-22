@@ -60,9 +60,10 @@ try (SpecFile sf = new SpecFile()) {
     System.out.println("Manufacturer: " + sf.manufacturer());
 
     for (int i = 0; i < sf.numberMeasurements(); i++) {
-        Measurement m = sf.measurement(i);  // borrowed — do not close
-        System.out.printf("  [%d] live=%.2fs counts=%.0f%n",
-            i, m.liveTime(), m.gammaCountSum());
+        try (Measurement m = sf.measurement(i)) {  // reference counted
+            System.out.printf("  [%d] live=%.2fs counts=%.0f%n",
+                i, m.liveTime(), m.gammaCountSum());
+        }
     }
 
     sf.writeToFile("detector.pcf", SaveSpectrumAsType.Pcf);
@@ -77,12 +78,45 @@ underlying C++ memory promptly. A background daemon thread (backed by
 `PhantomReference`, see `internal/HandleCleaner.java`) is also a safety net
 for users who forget to close — but explicit `close()` is strongly preferred.
 
-Measurements returned by `SpecFile.measurement(int)` are *borrowed* — their
-lifetime follows the parent `SpecFile`, and `close()` on them is a no-op.
-Measurements you create yourself with `new Measurement()` are *owned* —
-calling `close()` (or letting the GC see them unreachable) frees them.
-Calling `SpecFile.addMeasurement(m, true)` transfers ownership of `m` to
-the `SpecFile`.
+Measurements returned by `SpecFile.measurement(...)` are *file-backed*: each
+wrapper holds its own reference to the measurement, so it stays valid even
+after the `SpecFile` is modified or closed, and `close()` releases that
+reference. The `SpecFile` keeps bookkeeping about its measurements (sample
+numbers, detector names, sums, ...), so when possible change them through the
+`SpecFile.setMeasurement...(..., m)` methods; if you use the `Measurement`'s own
+setters, call `SpecFile.cleanup(...)` when you are done making changes.
+
+Measurements you create yourself with `new Measurement()`, `clone_()` or
+`SpecFile.sumMeasurements(...)` are *owned* and can be modified freely;
+`close()` (or letting the GC see them unreachable) frees them.
+`SpecFile.addMeasurement(m, ...)` transfers ownership of an owned `m` to the
+`SpecFile`; afterwards `m` is a file-backed handle to the added
+measurement, and should still be closed. A file-backed measurement can not be
+added to a file (add a `clone_()` of it instead).
+
+`Measurement.energyCalibration()` returns an `EnergyCalibration` holding its
+own reference to the (shared, unmodifiable) calibration, so it also stays valid
+after the measurement changes calibration or is closed. To give a measurement
+a new calibration, create an `EnergyCalibration`, set it up, call
+`toCountedRef()`, then pass it to `Measurement.setEnergyCalibration(...)` or
+`SpecFile.setMeasurementEnergyCalibration(...)`.
+
+The wrapper classes are thread-safe: every method holds the object's lock
+while it uses the native object, so a concurrent `close()` waits for calls in
+progress (and later calls throw `IllegalStateException`).
+
+## Errors and text encoding
+
+Errors from the native library are thrown as `SpecUtilsException`; no C++
+exception can escape into the JVM. Strings are passed to and from native code
+as standard UTF-8. Text in spectrum files that is not valid UTF-8 (often
+Latin-1 / Windows-1252, e.g. a `0xB0` degree sign) has each invalid byte
+decoded as the Latin-1 character with that value.
+
+Enum constants are mapped to the native library's enum values by name, so
+`ParserType.Uri`, `SaveSpectrumAsType.HtmlD3`, etc. only work if the native
+library was built with the corresponding option; otherwise using them throws
+`SpecUtilsException`.
 
 ## Comparison with the SWIG binding
 

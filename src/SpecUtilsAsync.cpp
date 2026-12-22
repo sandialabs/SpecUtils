@@ -233,8 +233,20 @@ namespace SpecUtilsAsync
     }
     std::lock_guard<std::mutex> lock( m_exception_mutex );
     if( m_exception )
-      std::rethrow_exception( m_exception );
+    {
+      std::exception_ptr the_exception = m_exception;
+      m_exception = nullptr;
+      std::rethrow_exception( the_exception );
+    }
 #elif( defined(ThreadPool_USING_SERIAL ) )
+    // Jobs already ran in post(); re-throw (once) any exception one of them threw.
+    std::lock_guard<std::mutex> lock( m_exception_mutex );
+    if( m_exception )
+    {
+      std::exception_ptr the_exception = m_exception;
+      m_exception = nullptr;
+      std::rethrow_exception( the_exception );
+    }
 #endif
   }//void join()
   
@@ -268,15 +280,11 @@ namespace SpecUtilsAsync
     }
     
 #if( defined(ThreadPool_USING_WT) )
-    bool notify = false;
-    
-    {
-      std::lock_guard<std::mutex> lock( m_mutex );
-      --m_nJobsLeft;
-      notify = (m_nJobsLeft==0);
-    }
-    
-    if( notify )
+    // Notify while holding m_mutex: once join() sees m_nJobsLeft==0 the owner may destroy this
+    //  pool, so m_condition must not be touched after m_mutex is released.
+    std::lock_guard<std::mutex> lock( m_mutex );
+    --m_nJobsLeft;
+    if( m_nJobsLeft == 0 )
       m_condition.notify_all();
 #endif //#if( SpecUtils_USE_WT_THREADPOOL )
   }//void dowork(...)

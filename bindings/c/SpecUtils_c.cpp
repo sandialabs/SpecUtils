@@ -19,12 +19,18 @@
 
 #include "SpecUtils_config.h"
 
+#include <set>
+#include <mutex>
 #include <chrono>
+#include <limits>
+#include <memory>
 #include <cstring>
 #include <fstream>
 #include <assert.h>
 #include <iostream>
 #include <iterator>
+#include <algorithm>
+#include <unordered_map>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/DateTime.h"
@@ -38,7 +44,9 @@ using namespace std;
 
 // Begin some sanity checks to force us to keep the C interface in sync with the C++ interface
 //
-//  Check `SpecUtils_ParserType` has same values as `SpecUtils::ParserType enum`
+//  Check `SpecUtils_ParserType` has same values as `SpecUtils::ParserType enum`, for the formats that are
+//  always compiled in (i.e., up through `Asc`); the optional formats after that are translated by name in
+//  `to_cpp_parser_type(...)`, since the C enum values are fixed, but the C++ ones depend on build options.
 static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_N42_2006) == static_cast<int>(SpecUtils::ParserType::N42_2006),
               "SpecUtils_ParserType needs updating" );
 static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_N42_2012) == static_cast<int>(SpecUtils::ParserType::N42_2012),
@@ -91,17 +99,15 @@ static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_AspectSpc
               "SpecUtils_ParserType needs updating" );
 static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_Asc) == static_cast<int>(SpecUtils::ParserType::Asc),
               "SpecUtils_ParserType needs updating" );
-#if( SpecUtils_ENABLE_URI_SPECTRA )
-static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_Uri) == static_cast<int>(SpecUtils::ParserType::Uri),
-              "SpecUtils_ParserType needs updating" );
-#endif
-static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_Mpa) == static_cast<int>(SpecUtils::ParserType::Mpa),
-              "SpecUtils_ParserType needs updating" );
-static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_Auto) == static_cast<int>(SpecUtils::ParserType::Auto),
-              "SpecUtils_ParserType needs updating" );
+static_assert( (static_cast<int>(SpecUtils::ParserType::Asc) + 1 + SpecUtils_ENABLE_URI_SPECTRA)
+                == static_cast<int>(SpecUtils::ParserType::Mpa),
+              "SpecUtils_ParserType needs updating (new optional C++ format? update to_cpp_parser_type)" );
+static_assert( (static_cast<int>(SpecUtils::ParserType::Mpa) + 1) == static_cast<int>(SpecUtils::ParserType::Auto),
+              "SpecUtils_ParserType needs updating (new C++ format? update to_cpp_parser_type)" );
 
-  
-// Check `SpecUtils_SaveSpectrumAsType` has same values as `SpecUtils::SaveSpectrumAsType`.
+
+// Check `SpecUtils_SaveSpectrumAsType` has same values as `SpecUtils::SaveSpectrumAsType`, for the always
+//  compiled in formats (i.e., up through `Asc`); see `to_cpp_save_type(...)` for the others.
 static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsTxt)
               == static_cast<int>(SpecUtils::SaveSpectrumAsType::Txt),
               "SpecUtils_SaveSpectrumAsType needs updating" );
@@ -149,27 +155,10 @@ static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsAs
               == static_cast<int>(SpecUtils::SaveSpectrumAsType::Asc),
               "SpecUtils_SaveSpectrumAsType needs updating" );
 
-#if( SpecUtils_ENABLE_D3_CHART )
-static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsHtmlD3) 
-              == static_cast<int>(SpecUtils::SaveSpectrumAsType::HtmlD3),
-              "SpecUtils_SaveSpectrumAsType needs updating" );
-#endif
-
-#if( SpecUtils_INJA_TEMPLATES )
-static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsTemplate) 
-              == static_cast<int>(SpecUtils::SaveSpectrumAsType::Template),
-              "SpecUtils_SaveSpectrumAsType needs updating" );
-#endif
-
-#if( SpecUtils_ENABLE_URI_SPECTRA )
-static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsUri) 
-              == static_cast<int>(SpecUtils::SaveSpectrumAsType::Uri),
-              "SpecUtils_SaveSpectrumAsType needs updating" );
-#endif
-
-static_assert( static_cast<int>(SpecUtils_SaveSpectrumAsType::SpecUtils_SaveAsNumTypes) 
-              == static_cast<int>(SpecUtils::SaveSpectrumAsType::NumTypes),
-              "SpecUtils_SaveSpectrumAsType needs updating" );
+static_assert( (static_cast<int>(SpecUtils::SaveSpectrumAsType::Asc) + 1 + SpecUtils_ENABLE_D3_CHART
+                + SpecUtils_INJA_TEMPLATES + SpecUtils_ENABLE_URI_SPECTRA)
+                == static_cast<int>(SpecUtils::SaveSpectrumAsType::NumTypes),
+              "SpecUtils_SaveSpectrumAsType needs updating (new C++ format? update to_cpp_save_type)" );
 
 
 // Check `SpecUtils_DetectorType` has same values as `SpecUtils::DetectorType`.
@@ -405,6 +394,268 @@ static_assert( static_cast<int>(SpecUtils_SourceType::SpecUtils_SourceType_Unkno
 
 namespace // - private functions for this file
 {
+  void log_error( const char * const func, const char * const msg )
+  {
+    cerr << func << ": " << msg << endl;
+  }
+
+/** Closes a `try` block in an `extern "C"` function: a C++ exception must never propagate into C code,
+ so log it, and return `errval` (leave the argument empty for `void` functions).
+ */
+#define SPECUTILS_C_CATCH( errval ) \
+  catch( std::exception &e ) \
+  { \
+    log_error( __func__, e.what() ); \
+    return errval; \
+  }catch( ... ) \
+  { \
+    log_error( __func__, "unknown exception" ); \
+    return errval; \
+  }
+
+
+  /** The objects of type `T` the C caller currently owns: created by a `*_create()`, `*_clone()`, or
+   similar function, and not yet destroyed, or handed to a `SpecFile` / counted-ref.
+
+   Ownership is only transferred by `take(...)`-ing an object from here, so an object can never end up
+   with two independent `shared_ptr` control blocks (which would double-free), and `*_destroy(...)` of an
+   object the caller does not own (e.g., one owned by a `SpecFile`) is detected, instead of being a double-free.
+   */
+  template<typename T>
+  class CallerOwned
+  {
+  public:
+    static CallerOwned &instance()
+    {
+      // Intentionally never destroyed, so it remains usable during static destruction.
+      static CallerOwned * const registry = new CallerOwned();
+      return *registry;
+    }
+
+    T *add( const shared_ptr<T> &obj )
+    {
+      assert( obj );
+      std::lock_guard<std::mutex> lock( m_mutex );
+      m_objects[obj.get()] = obj;
+      return obj.get();
+    }
+
+    /** Removes the object from the registry, and returns it; returns nullptr if the caller doesnt own `ptr`. */
+    shared_ptr<T> take( const void * const ptr )
+    {
+      std::lock_guard<std::mutex> lock( m_mutex );
+      const auto pos = m_objects.find( static_cast<const T *>(ptr) );
+      if( pos == m_objects.end() )
+        return nullptr;
+
+      const shared_ptr<T> obj = pos->second;
+      m_objects.erase( pos );
+      return obj;
+    }
+
+    bool contains( const void * const ptr ) const
+    {
+      std::lock_guard<std::mutex> lock( m_mutex );
+      return (m_objects.count( static_cast<const T *>(ptr) ) != 0);
+    }
+
+  private:
+    CallerOwned() = default;
+
+    mutable std::mutex m_mutex;
+    std::unordered_map<const T *, shared_ptr<T>> m_objects;
+  };//class CallerOwned
+
+  typedef CallerOwned<SpecUtils::Measurement> CallerOwnedMeasurements;
+  typedef CallerOwned<SpecUtils::EnergyCalibration> CallerOwnedEnergyCals;
+
+  /** Every `SpecUtils_CountedRef_EnergyCal` handle points to one of these. */
+  typedef shared_ptr<const SpecUtils::EnergyCalibration> EnergyCalRef;
+
+  /** The calibrations created by the caller that are now managed by counted refs.
+
+   The caller may still fill these out, but once a Measurement uses one, its number of channels must not
+   change, since that would no longer match the Measurement's channel counts (leading to out-of-bounds reads).
+   */
+  class CountedRefEnergyCals
+  {
+  public:
+    static CountedRefEnergyCals &instance()
+    {
+      // Intentionally never destroyed, so it remains usable during static destruction.
+      static CountedRefEnergyCals * const registry = new CountedRefEnergyCals();
+      return *registry;
+    }
+
+    void add( const shared_ptr<SpecUtils::EnergyCalibration> &cal )
+    {
+      assert( cal );
+      std::lock_guard<std::mutex> lock( m_mutex );
+
+      // Remove de-allocated calibrations, but only each time the map doubles in size, to keep this cheap
+      if( m_cals.size() >= m_next_cleanup_size )
+      {
+        for( auto iter = m_cals.begin(); iter != m_cals.end(); )
+          iter = iter->second.cal.expired() ? m_cals.erase( iter ) : std::next( iter );
+        m_next_cleanup_size = std::max( size_t(64), 2*m_cals.size() );
+      }
+
+      Entry &entry = m_cals[cal.get()];
+      entry.cal = cal;
+      entry.used_by_measurement = false;
+    }
+
+    /** To be called before giving a Measurement the calibration; is a no-op if we arent tracking `cal`. */
+    void set_used_by_measurement( const SpecUtils::EnergyCalibration * const cal )
+    {
+      std::lock_guard<std::mutex> lock( m_mutex );
+      const auto pos = m_cals.find( cal );
+      if( pos != m_cals.end() )
+        pos->second.used_by_measurement = true;
+    }
+
+    /** Returns if the caller may set `ptr` to a calibration with `num_channels` channels. */
+    bool can_modify( const void * const ptr, const size_t num_channels ) const
+    {
+      std::lock_guard<std::mutex> lock( m_mutex );
+      const auto pos = m_cals.find( static_cast<const SpecUtils::EnergyCalibration *>(ptr) );
+      if( pos == m_cals.end() )
+        return false;
+
+      const shared_ptr<const SpecUtils::EnergyCalibration> cal = pos->second.cal.lock();
+      return cal && (!pos->second.used_by_measurement || (cal->num_channels() == num_channels));
+    }
+
+  private:
+    CountedRefEnergyCals() = default;
+
+    struct Entry
+    {
+      std::weak_ptr<const SpecUtils::EnergyCalibration> cal;
+      bool used_by_measurement = false;
+    };
+
+    mutable std::mutex m_mutex;
+    size_t m_next_cleanup_size = 64;
+    std::unordered_map<const SpecUtils::EnergyCalibration *, Entry> m_cals;
+  };//class CountedRefEnergyCals
+
+  const EnergyCalRef *to_cal_ref( const SpecUtils_CountedRef_EnergyCal * const instance )
+  {
+    return reinterpret_cast<const EnergyCalRef *>( instance );
+  }
+
+
+  /** Returns the value of a C enum argument, without loading it as the enum type: C callers may pass any int,
+   and loading an enum-typed value outside of the enumerators range is undefined behavior in C++.
+   */
+  template<typename E>
+  int c_enum_value( const E &val )
+  {
+    static_assert( sizeof(E) == sizeof(int), "Unexpected C enum size" );
+    int value = 0;
+    memcpy( &value, &val, sizeof(int) );
+    return value;
+  }
+
+
+  /** Translates the C enum value to the C++ one; returns false if the format is not compiled in, or invalid. */
+  bool to_cpp_parser_type( const SpecUtils_ParserType &type, SpecUtils::ParserType &answer )
+  {
+    const int value = c_enum_value( type );
+    if( (value >= 0) && (value <= static_cast<int>(SpecUtils_Parser_Asc)) )
+    {
+      answer = static_cast<SpecUtils::ParserType>( value ); //Same values, as static_assert'ed above
+      return true;
+    }
+
+    switch( value )
+    {
+      case SpecUtils_Parser_Uri:
+#if( SpecUtils_ENABLE_URI_SPECTRA )
+        answer = SpecUtils::ParserType::Uri;
+        return true;
+#else
+        return false;
+#endif
+      case SpecUtils_Parser_Mpa:
+        answer = SpecUtils::ParserType::Mpa;
+        return true;
+      case SpecUtils_Parser_Auto:
+        answer = SpecUtils::ParserType::Auto;
+        return true;
+      default:
+        break;
+    }//switch( value )
+
+    return false;
+  }//to_cpp_parser_type(...)
+
+
+  /** Translates the C enum value to the C++ one; returns false if the format is not compiled in, or invalid. */
+  bool to_cpp_save_type( const SpecUtils_SaveSpectrumAsType &type, SpecUtils::SaveSpectrumAsType &answer )
+  {
+    const int value = c_enum_value( type );
+    if( (value >= 0) && (value <= static_cast<int>(SpecUtils_SaveAsAsc)) )
+    {
+      answer = static_cast<SpecUtils::SaveSpectrumAsType>( value ); //Same values, as static_assert'ed above
+      return true;
+    }
+
+    switch( value )
+    {
+#if( SpecUtils_ENABLE_D3_CHART )
+      case SpecUtils_SaveAsHtmlD3:
+        answer = SpecUtils::SaveSpectrumAsType::HtmlD3;
+        return true;
+#endif
+#if( SpecUtils_INJA_TEMPLATES )
+      case SpecUtils_SaveAsTemplate:
+        answer = SpecUtils::SaveSpectrumAsType::Template;
+        return true;
+#endif
+#if( SpecUtils_ENABLE_URI_SPECTRA )
+      case SpecUtils_SaveAsUri:
+        answer = SpecUtils::SaveSpectrumAsType::Uri;
+        return true;
+#endif
+      default:
+        break;
+    }//switch( value )
+
+    return false;
+  }//to_cpp_save_type(...)
+
+
+  /** Copies a C array of strings, skipping NULL entries. */
+  vector<string> to_string_vector( const char * const * const strs, const uint32_t num_strs )
+  {
+    vector<string> answer;
+    if( !strs )
+      return answer;
+
+    answer.reserve( num_strs );
+    for( uint32_t i = 0; i < num_strs; ++i )
+    {
+      if( strs[i] )
+        answer.push_back( strs[i] );
+    }
+
+    return answer;
+  }//to_string_vector(...)
+
+
+  /** Converts a time to micro-seconds since the UNIX epoch, with zero indicating no (valid) time. */
+  int64_t to_usecs_since_epoch( const SpecUtils::time_point_t &tp )
+  {
+    if( SpecUtils::is_special(tp) )
+      return 0;
+
+    const SpecUtils::time_point_t epoch{};
+    return static_cast<int64_t>( chrono::duration_cast<chrono::microseconds>(tp - epoch).count() );
+  }
+
+
   shared_ptr<const SpecUtils::Measurement> get_shared_ptr( const SpecUtils::SpecFile * const specfile,
                                                                const SpecUtils_Measurement * const measurement )
   {
@@ -435,10 +686,13 @@ namespace // - private functions for this file
 }//namespace - private functions for this file
 
 
-SpecUtils_SpecFile *SpecUtils_SpecFile_create()
+SpecUtils_SpecFile *SpecUtils_SpecFile_create( void )
 {
-  SpecUtils::SpecFile *ptr = new SpecUtils::SpecFile();
-  return reinterpret_cast<SpecUtils_SpecFile *>( ptr );
+  try
+  {
+    SpecUtils::SpecFile *ptr = new SpecUtils::SpecFile();
+    return reinterpret_cast<SpecUtils_SpecFile *>( ptr );
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
 
@@ -449,26 +703,19 @@ SpecUtils_SpecFile *SpecUtils_SpecFile_clone( const SpecUtils_SpecFile * const i
     const SpecUtils::SpecFile *orig = reinterpret_cast<const SpecUtils::SpecFile *>( instance );
     if( !orig )
       throw runtime_error( "null input" );
-    
-    SpecUtils::SpecFile *copy = new SpecUtils::SpecFile();
+
+    unique_ptr<SpecUtils::SpecFile> copy( new SpecUtils::SpecFile() );
     *copy = *orig;
-    
-    return reinterpret_cast<SpecUtils_SpecFile *>( copy );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_SpecFile_clone: " << e.what() << endl;
-  }
-  
-  return nullptr;
+
+    return reinterpret_cast<SpecUtils_SpecFile *>( copy.release() );
+  }SPECUTILS_C_CATCH( nullptr )
 }
-  
+
 
 void SpecUtils_SpecFile_destroy( SpecUtils_SpecFile *instance )
 {
-  assert( instance );
   SpecUtils::SpecFile *ptr = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  if( ptr )
-    delete ptr;
+  delete ptr;
 }
 
 
@@ -480,29 +727,18 @@ void SpecUtils_SpecFile_set_equal( SpecUtils_SpecFile *lhs, const SpecUtils_Spec
     auto rhs_raw = reinterpret_cast<const SpecUtils::SpecFile *>( rhs );
     if( !lhs_raw )
       throw runtime_error( "null lhs" );
-    
+
     if( !rhs_raw )
-      throw runtime_error( "null lhs" );
-    
+      throw runtime_error( "null rhs" );
+
     *lhs_raw = *rhs_raw;
-  }catch( std::exception &e )
-  {
-    // Really dont expect to get here - so we arent returning an error code or anything
-    cerr << "SpecUtils_SpecFile_set_equal: " << e.what() << endl;
-  }
+  }SPECUTILS_C_CATCH( ) // Really dont expect to get here - so we arent returning an error code or anything
 }
 
 
 bool SpecFile_load_file( SpecUtils_SpecFile *instance, const char * const filename )
 {
-  assert( instance );
-  if( !instance )
-    return false;
-  
-  SpecUtils::SpecFile *ptr = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  const bool success = ptr->load_file( filename, SpecUtils::ParserType::Auto, filename );
-  
-  return success;
+  return SpecFile_load_file_from_format( instance, filename, SpecUtils_Parser_Auto );
 }
 
 
@@ -510,23 +746,24 @@ bool SpecFile_load_file_from_format( SpecUtils_SpecFile * const instance,
                                   const char * const filename,
                                   const SpecUtils_ParserType type )
 {
-  assert( instance );
-  if( !instance )
-    return false;
-  
   SpecUtils::SpecFile *ptr = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  
-  assert( (static_cast<int>(type) >= 0)
-         && (static_cast<int>(type) <= static_cast<int>(SpecUtils::ParserType::Auto)) );
-  
-  const SpecUtils::ParserType spt = SpecUtils::ParserType( static_cast<int>(type) );
-  
-  const bool success = ptr->load_file( filename, spt, filename );
-  
-  return success;
+  if( !ptr || !filename )
+    return false;
+
+  try
+  {
+    SpecUtils::ParserType spt = SpecUtils::ParserType::Auto;
+    if( !to_cpp_parser_type( type, spt ) )
+    {
+      log_error( __func__, "invalid, or not compiled in, parser type" );
+      return false;
+    }
+
+    return ptr->load_file( filename, spt, filename );
+  }SPECUTILS_C_CATCH( false )
 }
-  
-  
+
+
 
 bool SpecUtils_write_to_file( SpecUtils_SpecFile *instance,
                            const char *filename,
@@ -535,19 +772,28 @@ bool SpecUtils_write_to_file( SpecUtils_SpecFile *instance,
   assert( instance && filename );
   if( !instance || !filename )
     return false;
-  
-  const SpecUtils::SaveSpectrumAsType save_type = SpecUtils::SaveSpectrumAsType( static_cast<int>(type) );
+
   SpecUtils::SpecFile *ptr = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  
+
   try
   {
+    SpecUtils::SaveSpectrumAsType save_type = SpecUtils::SaveSpectrumAsType::NumTypes;
+    if( !to_cpp_save_type( type, save_type ) )
+    {
+      log_error( __func__, "invalid, or not compiled in, output format" );
+      return false;
+    }
+
+    // `SpecFile::write_to_file` would also refuse to overwrite; checking here just gives a clearer message.
+    if( SpecUtils::is_file( filename ) || SpecUtils::is_directory( filename ) )
+    {
+      log_error( __func__, (string("'") + filename + "' already exists; not overwriting.").c_str() );
+      return false;
+    }
+
     ptr->write_to_file( filename, save_type );
-  }catch( std::exception &e )
-  {
-    std::cerr << "SpecUtils_write_to_file - failed write: " << e.what() << endl;
-    return false;
-  }
-  
+  }SPECUTILS_C_CATCH( false )
+
   return true;
 }//
   
@@ -573,7 +819,19 @@ uint32_t SpecUtils_SpecFile_number_gamma_channels( const SpecUtils_SpecFile * co
 {
   assert( instance );
   const SpecUtils::SpecFile *ptr = reinterpret_cast<const SpecUtils::SpecFile *>( instance );
-  return ptr ? static_cast<uint32_t>( ptr->num_gamma_channels() ) : uint32_t(0);
+  if( !ptr )
+    return 0;
+
+  try
+  {
+    // `SpecFile::num_gamma_channels()` returns the first channel count above 6 it finds, but the C API
+    //  promises the maximum, so callers can size one buffer to hold any measurements channel data.
+    size_t max_nchannel = 0;
+    for( const shared_ptr<const SpecUtils::Measurement> &m : ptr->measurements() )
+      max_nchannel = std::max( max_nchannel, m->num_gamma_channels() );
+
+    return static_cast<uint32_t>( max_nchannel );
+  }SPECUTILS_C_CATCH( 0 )
 }
 
 
@@ -593,12 +851,9 @@ SpecUtils_SpecFile_get_measurement_by_index( const SpecUtils_SpecFile * const in
 
   try
   {
-    std::shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement( size_t(index) );
+    const shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement_at_index( size_t(index) );
     return reinterpret_cast<const SpecUtils_Measurement *>( meas.get() );
-  }catch( std::exception & )
-  {
-    return nullptr;
-  }
+  }SPECUTILS_C_CATCH( nullptr )
 }
   
 
@@ -611,11 +866,14 @@ SpecUtils_SpecFile_get_measurement_by_sample_det( const SpecUtils_SpecFile * con
   const SpecUtils::SpecFile *ptr = reinterpret_cast<const SpecUtils::SpecFile *>( instance );
   if( !ptr || !det_name )
     return nullptr;
-  
-  const string det_name_str = det_name;
-  shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement( sample_number, det_name_str );
 
-  return reinterpret_cast<const SpecUtils_Measurement *>( meas.get() );
+  try
+  {
+    const string det_name_str = det_name;
+    const shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement( sample_number, det_name_str );
+
+    return reinterpret_cast<const SpecUtils_Measurement *>( meas.get() );
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
 
@@ -635,15 +893,12 @@ SpecUtils_SpecFile_get_measurement_ref_by_index( const SpecUtils_SpecFile * cons
 
   try
   {
-    shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement( size_t(index) );
+    const shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement_at_index( size_t(index) );
     if( !meas )
       return nullptr;
     auto ref = new shared_ptr<const SpecUtils::Measurement>( meas );
     return reinterpret_cast<const SpecUtils_CountedRef_Measurement *>( ref );
-  }catch( std::exception & )
-  {
-    return nullptr;
-  }
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
 
@@ -659,15 +914,12 @@ SpecUtils_SpecFile_get_measurement_ref_by_sample_det( const SpecUtils_SpecFile *
 
   try
   {
-    shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement( sample_number, string(det_name) );
+    const shared_ptr<const SpecUtils::Measurement> meas = ptr->measurement( sample_number, string(det_name) );
     if( !meas )
       return nullptr;
     auto ref = new shared_ptr<const SpecUtils::Measurement>( meas );
     return reinterpret_cast<const SpecUtils_CountedRef_Measurement *>( ref );
-  }catch( std::exception & )
-  {
-    return nullptr;
-  }
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
 
@@ -682,8 +934,7 @@ SpecUtils_Measurement_ptr_from_ref( const SpecUtils_CountedRef_Measurement * con
 void SpecUtils_CountedRef_Measurement_destroy( const SpecUtils_CountedRef_Measurement *instance )
 {
   auto ref = reinterpret_cast<const shared_ptr<const SpecUtils::Measurement> *>( instance );
-  assert( ref );
-  delete ref;  //deleting a pointer-to-const is well-defined; releases this reference
+  delete ref;  //deleting a pointer-to-const is well-defined; releases this reference (NULL is a no-op)
 }
 
 
@@ -794,14 +1045,53 @@ bool SpecUtils_SpecFile_add_measurement( SpecUtils_SpecFile * instance,
                 const bool do_cleanup )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  SpecUtils::Measurement *meas_raw = reinterpret_cast<SpecUtils::Measurement *>( measurement );
-  assert( meas_raw && specfile );
-  if( !meas_raw || !specfile )
+  if( !measurement || !specfile )
+    return false;
+
+  // Only adopt measurements the caller owns, re-using their existing shared_ptr; wrapping the raw pointer
+  //  in a new shared_ptr would give a measurement already owned by a SpecFile (or added before) two owners.
+  CallerOwnedMeasurements &caller_owned = CallerOwnedMeasurements::instance();
+  shared_ptr<SpecUtils::Measurement> meas;
+
+  try
+  {
+    meas = caller_owned.take( measurement );
+    if( !meas )
+    {
+      log_error( __func__, "measurement is not owned by the caller (e.g., it is owned by a SpecFile, or was"
+                " not created by SpecUtils_Measurement_create/_clone or SpecUtils_SpecFile_sum_measurements)"
+                " - not adding it." );
+      return false;
+    }
+
+    specfile->add_measurement( meas, do_cleanup );
+    
+    return true;
+  }catch( std::exception &e )
+  {
+    log_error( __func__, e.what() );
+  }catch( ... )
+  {
+    log_error( __func__, "unknown exception" );
+  }
+  
+  // `SpecFile::add_measurement` may have inserted `meas` before a cleanup threw; if so the file owns it,
+  //  otherwise give it back to the caller.
+  if( !meas )
     return false;
   
-  specfile->add_measurement( shared_ptr<SpecUtils::Measurement>( meas_raw ), do_cleanup );
+  try
+  {
+    for( const shared_ptr<const SpecUtils::Measurement> &m : specfile->measurements() )
+    {
+      if( m == meas )
+        return true;
+    }
+    
+    caller_owned.add( meas );
+  }SPECUTILS_C_CATCH( false )
   
-  return true;
+  return false;
 }
 
 
@@ -810,14 +1100,18 @@ bool SpecUtils_SpecFile_remove_measurement( SpecUtils_SpecFile * instance,
                    const bool do_cleanup )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  
-  shared_ptr<const SpecUtils::Measurement> owned_meas = get_shared_ptr( specfile, measurement );
-  assert( owned_meas );
-  if( !owned_meas )
-    return false;
-  
-  specfile->remove_measurement( owned_meas, do_cleanup );
-  
+
+  try
+  {
+    // Not finding the measurement in this file is a documented `false` return, not a programming error.
+    const shared_ptr<const SpecUtils::Measurement> owned_meas = get_shared_ptr( specfile, measurement );
+    if( !owned_meas )
+      return false;
+
+    // The file releases its reference; `owned_meas` (or a caller's counted-ref) is now the last owner.
+    specfile->remove_measurement( owned_meas, do_cleanup );
+  }SPECUTILS_C_CATCH( false )
+
   return true;
 }
 
@@ -827,23 +1121,37 @@ bool SpecUtils_SpecFile_remove_measurements( SpecUtils_SpecFile * instance,
                     const uint32_t number_to_remove )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  if( !specfile || !measurements )
+  if( !specfile )
     return false;
-  
+
   if( number_to_remove == 0 )
     return true;
-   
-  vector<shared_ptr<const SpecUtils::Measurement>> owned_meass( number_to_remove );
-  for( uint32_t index = 0; index < number_to_remove; index += 1 )
+
+  if( !measurements )
+    return false;
+
+  try
   {
-    owned_meass[index] = get_shared_ptr( specfile, measurements[index] );
-    assert( owned_meass[index] );
-    if( !owned_meass[index] )
-      return false;
-  }
-  
-  specfile->remove_measurements( owned_meass );
-  
+    set<const SpecUtils_Measurement *> already_listed;
+    vector<shared_ptr<const SpecUtils::Measurement>> owned_meass;
+    owned_meass.reserve( number_to_remove );
+
+    for( uint32_t index = 0; index < number_to_remove; index += 1 )
+    {
+      // `SpecFile::remove_measurements` throws if passed more measurements than it has, so de-duplicate.
+      if( !already_listed.insert( measurements[index] ).second )
+        continue;
+
+      shared_ptr<const SpecUtils::Measurement> meas = get_shared_ptr( specfile, measurements[index] );
+      if( !meas )
+        return false;
+
+      owned_meass.push_back( std::move(meas) );
+    }//for( loop over input measurements )
+
+    specfile->remove_measurements( owned_meass );
+  }SPECUTILS_C_CATCH( false )
+
   return true;
 }
 
@@ -871,8 +1179,11 @@ void SpecUtils_SpecFile_cleanup( SpecUtils_SpecFile * instance,
   if( dont_change_sample_numbers && !reorder_by_time )
     flags |= SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples;
   
-  if( specfile )
-    specfile->cleanup_after_load( flags );
+  try
+  {
+    if( specfile )
+      specfile->cleanup_after_load( flags );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -893,23 +1204,37 @@ SpecUtils_SpecFile_sum_measurements( const SpecUtils_SpecFile * const instance,
 {
   const SpecUtils::SpecFile *specfile = reinterpret_cast<const SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( !specfile )
+  if( !specfile
+     || (number_sample_numbers && !sample_numbers)
+     || (number_detector_names && !detector_names) )
     return nullptr;
   
-  const set<int> samplenums( sample_numbers, sample_numbers + number_sample_numbers );
-  const vector<string> det_names( detector_names, detector_names + number_detector_names );
-  
-  shared_ptr<SpecUtils::Measurement> result = specfile->sum_measurements( samplenums, det_names, nullptr);
-  assert( result );
-  if( !result )
-    return nullptr;
-  
-  // I dont think there is a safe/legal way to release a pointer from a smart pointer???
-  
-  SpecUtils::Measurement *res_cpy = new SpecUtils::Measurement( *result );
-  
-  return reinterpret_cast<SpecUtils_Measurement *>( res_cpy );
-}//
+  try
+  {
+    set<int> samplenums;
+    if( number_sample_numbers )
+      samplenums.insert( sample_numbers, sample_numbers + number_sample_numbers );
+    
+    vector<string> det_names;
+    det_names.reserve( number_detector_names );
+    for( uint32_t i = 0; i < number_detector_names; ++i )
+    {
+      if( !detector_names[i] )
+        return nullptr;
+      det_names.push_back( detector_names[i] );
+    }
+    
+    // Throws for invalid sample numbers or detector names; returns nullptr for empty inputs, or if a
+    //  common energy calibration can not be found.
+    const shared_ptr<SpecUtils::Measurement> result = specfile->sum_measurements( samplenums, det_names, nullptr );
+    if( !result )
+      return nullptr;
+    
+    // `result` is a new Measurement nothing else references, so hand it (and its shared_ptr) to the caller.
+    SpecUtils::Measurement * const answer = CallerOwnedMeasurements::instance().add( result );
+    return reinterpret_cast<SpecUtils_Measurement *>( answer );
+  }SPECUTILS_C_CATCH( nullptr )
+}//SpecUtils_SpecFile_sum_measurements(...)
 
 
 uint32_t SpecUtils_SpecFile_memmorysize( const SpecUtils_SpecFile * const instance )
@@ -1157,8 +1482,11 @@ void SpecUtils_SpecFile_set_filename( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile && filename )
-    specfile->set_filename( filename );
+  try
+  {
+    if( specfile && filename )
+      specfile->set_filename( filename );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -1167,18 +1495,14 @@ void SpecUtils_SpecFile_set_remarks( SpecUtils_SpecFile *instance,
                                  const uint32_t number_remarks )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  assert( specfile && remarks );
-  if( !specfile || !remarks )
+  assert( specfile );
+  if( !specfile || (!remarks && number_remarks) )
     return;
   
-  vector<string> remarksvec( number_remarks );
-  for( uint32_t i = 0; i < number_remarks; ++i )
+  try
   {
-    assert( remarks[i] );
-    remarksvec[i] = remarks[i];
-  }
-  
-  specfile->set_remarks( remarksvec );
+    specfile->set_remarks( to_string_vector( remarks, number_remarks ) );
+  }SPECUTILS_C_CATCH( )
 }
 
   
@@ -1187,8 +1511,11 @@ void SpecUtils_SpecFile_add_remark( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile && remark );
-  if( specfile && remark )
-    specfile->add_remark( remark );
+  try
+  {
+    if( specfile && remark )
+      specfile->add_remark( remark );
+  }SPECUTILS_C_CATCH( )
 }
 
   
@@ -1197,18 +1524,14 @@ void SpecUtils_SpecFile_set_parse_warnings( SpecUtils_SpecFile *instance,
                                         const uint32_t number_warnings )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  assert( specfile && warnings );
-  if( !specfile || !warnings )
+  assert( specfile );
+  if( !specfile || (!warnings && number_warnings) )
     return;
   
-  vector<string> warningsvec( number_warnings );
-  for( uint32_t i = 0; i < number_warnings; ++i )
+  try
   {
-    assert( warnings[i] );
-    warningsvec[i] = warnings[i];
-  }
-  
-  specfile->set_parse_warnings( warningsvec );
+    specfile->set_parse_warnings( to_string_vector( warnings, number_warnings ) );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -1217,8 +1540,11 @@ void SpecUtils_SpecFile_set_uuid( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_uuid( file_uuid ? file_uuid : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_uuid( file_uuid ? file_uuid : "" );
+  }SPECUTILS_C_CATCH( )
 }
 
   
@@ -1235,8 +1561,11 @@ void SpecUtils_SpecFile_set_measurement_location_name( SpecUtils_SpecFile *insta
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_measurement_location_name( location_name ? location_name : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_measurement_location_name( location_name ? location_name : "" );
+  }SPECUTILS_C_CATCH( )
 }
   
 
@@ -1245,8 +1574,11 @@ void SpecUtils_SpecFile_set_inspection( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_inspection( inspection_type ? inspection_type : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_inspection( inspection_type ? inspection_type : "" );
+  }SPECUTILS_C_CATCH( )
 }
   
   
@@ -1255,8 +1587,11 @@ void SpecUtils_SpecFile_set_instrument_type( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_instrument_type( instrument_type ? instrument_type : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_instrument_type( instrument_type ? instrument_type : "" );
+  }SPECUTILS_C_CATCH( )
 }
 
   
@@ -1278,8 +1613,11 @@ void SpecUtils_SpecFile_set_manufacturer( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_manufacturer( manufacturer_name ? manufacturer_name : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_manufacturer( manufacturer_name ? manufacturer_name : "" );
+  }SPECUTILS_C_CATCH( )
 }
   
 
@@ -1288,8 +1626,11 @@ void SpecUtils_SpecFile_set_instrument_model( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_instrument_model( model ? model : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_instrument_model( model ? model : "" );
+  }SPECUTILS_C_CATCH( )
 }
   
 
@@ -1298,8 +1639,11 @@ void SpecUtils_SpecFile_set_instrument_id( SpecUtils_SpecFile *instance,
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
   assert( specfile );
-  if( specfile )
-    specfile->set_instrument_id( serial_number ? serial_number : "" );
+  try
+  {
+    if( specfile )
+      specfile->set_instrument_id( serial_number ? serial_number : "" );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -1318,13 +1662,7 @@ bool SpecUtils_SpecFile_change_detector_name( SpecUtils_SpecFile *instance,
     specfile->change_detector_name( original_name, new_name );
     
     return true;
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_SpecFile_change_detector_name: " << e.what() << endl;
-    return false;
-  }
-  
-  return false;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
@@ -1332,31 +1670,25 @@ bool set_energy_calibration_from_CALp_file( SpecUtils_SpecFile *instance,
                                              const char * const CALp_filepath )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  assert( specfile );
-  if( !specfile )
+  if( !specfile || !CALp_filepath )
     return false;
-  
-#ifdef _WIN32
-  const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(CALp_filepath);
-  std::ifstream t( wfilename.c_str() );
-#else
-  std::ifstream t( CALp_filepath );
-#endif
   
   try
   {
+#ifdef _WIN32
+    const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(CALp_filepath);
+    std::ifstream t( wfilename.c_str() );
+#else
+    std::ifstream t( CALp_filepath );
+#endif
+    
     if( !t )
       throw runtime_error( "couldnt open input CALp file." );
     
     specfile->set_energy_calibration_from_CALp_file( t );
     
     return true;
-  }catch( std::exception &e )
-  {
-    cerr << "set_energy_calibration_from_CALp_file: " << e.what() << endl;
-  }
-  
-  return false;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
@@ -1365,12 +1697,16 @@ bool SpecUtils_SpecFile_set_measurement_live_time( SpecUtils_SpecFile *instance,
                                    const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
   
-  if( m )
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
     specfile->set_live_time( live_time, m );
-  
-  return !!m;
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
@@ -1379,12 +1715,16 @@ bool SpecUtils_SpecFile_set_measurement_real_time( SpecUtils_SpecFile *instance,
                                    const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
   
-  if( m )
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
     specfile->set_real_time( real_time, m );
-  
-  return !!m;
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
   
 
@@ -1393,15 +1733,19 @@ bool SpecUtils_SpecFile_set_measurement_start_time( SpecUtils_SpecFile *instance
                                     const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
   
-  SpecUtils::time_point_t tp{};
-  tp += chrono::microseconds( microseconds_since_unix_epoch );
-  
-  if( m )
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    SpecUtils::time_point_t tp{};
+    tp += chrono::microseconds( microseconds_since_unix_epoch );
+    
     specfile->set_start_time( tp, m );
-  
-  return !!m;
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
@@ -1410,17 +1754,22 @@ bool SpecUtils_SpecFile_set_measurement_start_time_str( SpecUtils_SpecFile *inst
                                     const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
-  if( !specfile || !date_time || !m )
+  if( !specfile || !date_time )
     return false;
   
-  const SpecUtils::time_point_t tp = SpecUtils::time_from_string( date_time );
-  const bool valid_dt = !SpecUtils::is_special(tp);
-
-  if( m && valid_dt )
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    const SpecUtils::time_point_t tp = SpecUtils::time_from_string( date_time );
+    if( SpecUtils::is_special(tp) )
+      return false;
+    
     specfile->set_start_time( tp, m );
-  
-  return (m && valid_dt);
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
@@ -1430,16 +1779,16 @@ bool SpecUtils_SpecFile_set_measurement_remarks( SpecUtils_SpecFile *instance,
                                  const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
-  if( !specfile || !m )
-    return false;
   
-  vector<string> remarksvec;
-  if( remarks && number_remarks )
-    remarksvec.insert( end(remarksvec), remarks, remarks + number_remarks );
-  
-  specfile->set_remarks( remarksvec, m );
-  return true;
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    specfile->set_remarks( to_string_vector( remarks, number_remarks ), m );
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
   
   
@@ -1449,14 +1798,17 @@ bool SpecUtils_SpecFile_set_measurement_source_type( SpecUtils_SpecFile *instanc
                        const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
-  if( !m )
-    return false;
   
-  const SpecUtils::SourceType st = SpecUtils::SourceType( static_cast<int>(type) );
-  specfile->set_source_type( st, m );
-
-  return true;
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    const SpecUtils::SourceType st = SpecUtils::SourceType( static_cast<int>(type) );
+    specfile->set_source_type( st, m );
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
@@ -1467,16 +1819,19 @@ bool SpecUtils_SpecFile_set_measurement_position( SpecUtils_SpecFile *instance,
                     const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
-  if( !m )
-    return false;
-    
-  SpecUtils::time_point_t tp{};
-  tp += chrono::microseconds( microseconds_since_unix_epoch );
   
-  specfile->set_position( longitude, latitude, tp, m );
-
-  return true;
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    SpecUtils::time_point_t tp{};
+    tp += chrono::microseconds( microseconds_since_unix_epoch );
+    
+    specfile->set_position( longitude, latitude, tp, m );
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
   
 
@@ -1485,11 +1840,16 @@ bool SpecUtils_SpecFile_set_measurement_title( SpecUtils_SpecFile *instance,
                  const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
-  if( m )
-    specfile->set_title( title ? title : "", m );
   
-  return !!m; 
+  try
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    specfile->set_title( title ? title : "", m );
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
 
   
@@ -1499,51 +1859,49 @@ bool SpecUtils_SpecFile_set_measurement_contained_neutrons( SpecUtils_SpecFile *
                               const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+  
   try
   {
-    if( m )
-      specfile->set_contained_neutrons( contained, counts, m, neutron_live_time );
-  }catch( std::exception &e )
-  {
-    return false;
-  }
-  
-  return !!m;
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
+    if( !m )
+      return false;
+    
+    specfile->set_contained_neutrons( contained, counts, m, neutron_live_time );
+    return true;
+  }SPECUTILS_C_CATCH( false )
 }
 
 
 bool SpecUtils_SpecFile_set_measurement_energy_calibration( SpecUtils_SpecFile *instance,
-                         SpecUtils_CountedRef_EnergyCal *energy_cal,
+                         const SpecUtils_CountedRef_EnergyCal * const energy_cal,
                          const SpecUtils_Measurement * const measurement )
 {
   SpecUtils::SpecFile *specfile = reinterpret_cast<SpecUtils::SpecFile *>( instance );
-  const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
-  shared_ptr<const SpecUtils::EnergyCalibration> *cal
-                = reinterpret_cast<shared_ptr<const SpecUtils::EnergyCalibration> *>( energy_cal );
+  const EnergyCalRef * const cal = to_cal_ref( energy_cal );
   
   try
   {
+    const shared_ptr<const SpecUtils::Measurement> m = get_shared_ptr( specfile, measurement );
     if( !m )
       throw runtime_error( "Invalid measurement" );
     if( !cal )
       throw runtime_error( "null energy cal" );
     
+    CountedRefEnergyCals::instance().set_used_by_measurement( cal->get() );
     specfile->set_energy_calibration( *cal, m );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_SpecFile_set_measurement_energy_calibration: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
 
 
-SpecUtils_Measurement *SpecUtils_Measurement_create()
+SpecUtils_Measurement *SpecUtils_Measurement_create( void )
 {
-  SpecUtils::Measurement *m = new SpecUtils::Measurement();
-  return reinterpret_cast<SpecUtils_Measurement *>( m );
+  try
+  {
+    const shared_ptr<SpecUtils::Measurement> m = make_shared<SpecUtils::Measurement>();
+    return reinterpret_cast<SpecUtils_Measurement *>( CallerOwnedMeasurements::instance().add( m ) );
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
 
@@ -1555,27 +1913,27 @@ SpecUtils_Measurement * SpecUtils_Measurement_clone( const SpecUtils_Measurement
     if( !original )
       throw runtime_error( "null input." );
     
-    SpecUtils::Measurement *our_copy = new SpecUtils::Measurement();
+    // Use the copy constructor (`Measurement::operator=` does not copy parse warnings)
+    const shared_ptr<SpecUtils::Measurement> our_copy = make_shared<SpecUtils::Measurement>( *original );
     
-    *our_copy = *original;
-    
-    return reinterpret_cast<SpecUtils_Measurement *>( our_copy );
-  }catch( std::exception &e )
-  {
-    // Really dont expect to get here
-    cerr << "SpecUtils_Measurement_clone: " << e.what() << endl;
-  }
-  
-  return nullptr;
+    return reinterpret_cast<SpecUtils_Measurement *>( CallerOwnedMeasurements::instance().add( our_copy ) );
+  }SPECUTILS_C_CATCH( nullptr )
 }
   
 
 void SpecUtils_Measurement_destroy( SpecUtils_Measurement *instance )
 {
-  auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
-  assert( m );
-  if( m )
-    delete m;
+  if( !instance )
+    return;
+  
+  try
+  {
+    // Only measurements the caller owns are de-allocated; the shared_ptr from the registry is the last owner.
+    const shared_ptr<SpecUtils::Measurement> m = CallerOwnedMeasurements::instance().take( instance );
+    if( !m )
+      log_error( __func__, "measurement is not owned by the caller (e.g., it is, or was, owned by a SpecFile,"
+                " or was already destroyed) - not de-allocating it." );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -1597,14 +1955,11 @@ void SpecUtils_Measurement_set_equal( SpecUtils_Measurement *lhs, const SpecUtil
       throw runtime_error( "null lhs" );
     
     if( !rhs_raw )
-      throw runtime_error( "null lhs" );
+      throw runtime_error( "null rhs" );
     
     *lhs_raw = *rhs_raw;
-  }catch( std::exception &e )
-  {
-    // Really dont expect to get here - so we arent returning an error code or anything
-    cerr << "SpecUtils_Measurement_set_equal: " << e.what() << endl;
-  }
+    lhs_raw->set_parse_warnings( rhs_raw->parse_warnings() ); //`Measurement::operator=` doesnt copy these
+  }SPECUTILS_C_CATCH( ) // Really dont expect to get here - so we arent returning an error code or anything
 }
 
 
@@ -1649,31 +2004,38 @@ void SpecUtils_Measurement_set_description( SpecUtils_Measurement *instance,
   if( !m )
     return;
   
-  // We will erase existing description if empty string is passed in.
-  //  Otherwise we will update description.
-  string description( description_cstr ? description_cstr : "" );
-  if( !description.empty() )
-    description = "Description: " + description;
-  
-  vector<string> remarks = m->remarks();
-
-  // If there is already a description, over-write it
-  for( size_t i = 0; i < remarks.size(); ++i )
+  try
   {
-    if( SpecUtils::istarts_with(remarks[i], "Description:") )
+    // We will erase existing description if empty string is passed in.
+    //  Otherwise we will update description.
+    string description( description_cstr ? description_cstr : "" );
+    if( !description.empty() )
+      description = "Description: " + description;
+    
+    vector<string> remarks = m->remarks();
+    
+    // If there is already a description, over-write it
+    for( size_t i = 0; i < remarks.size(); ++i )
     {
-      if( description.empty() )
-        remarks.erase( begin(remarks) + i );
-      else
-        remarks[i] = description;
-      
-      m->set_remarks( remarks );
+      if( SpecUtils::istarts_with(remarks[i], "Description:") )
+      {
+        if( description.empty() )
+          remarks.erase( begin(remarks) + i );
+        else
+          remarks[i] = description;
+        
+        m->set_remarks( remarks );
+        return;
+      }
+    }//
+    
+    // No existing description; only add a remark if there is something to set.
+    if( description.empty() )
       return;
-    }
-  }//
-  
-  remarks.push_back( description );
-  m->set_remarks( remarks );
+    
+    remarks.push_back( description );
+    m->set_remarks( remarks );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -1709,31 +2071,38 @@ void SpecUtils_Measurement_set_source_string( SpecUtils_Measurement *instance,
   if( !m )
     return;
   
-  // We will erase existing description if empty string is passed in.
-  //  Otherwise we will update description.
-  string src_string( source_string_cstr ? source_string_cstr : "" );
-  if( !src_string.empty() )
-    src_string = "Source: " + src_string;
-  
-  vector<string> remarks = m->remarks();
-
-  // If there is already a source string, over-write it
-  for( size_t i = 0; i < remarks.size(); ++i )
+  try
   {
-    if( SpecUtils::istarts_with(remarks[i], "Source:") )
+    // We will erase existing source string if empty string is passed in.
+    //  Otherwise we will update source string.
+    string src_string( source_string_cstr ? source_string_cstr : "" );
+    if( !src_string.empty() )
+      src_string = "Source: " + src_string;
+    
+    vector<string> remarks = m->remarks();
+    
+    // If there is already a source string, over-write it
+    for( size_t i = 0; i < remarks.size(); ++i )
     {
-      if( src_string.empty() )
-        remarks.erase( begin(remarks) + i );
-      else
-        remarks[i] = src_string;
-      
-      m->set_remarks( remarks );
+      if( SpecUtils::istarts_with(remarks[i], "Source:") )
+      {
+        if( src_string.empty() )
+          remarks.erase( begin(remarks) + i );
+        else
+          remarks[i] = src_string;
+        
+        m->set_remarks( remarks );
+        return;
+      }
+    }//
+    
+    // No existing source string; only add a remark if there is something to set.
+    if( src_string.empty() )
       return;
-    }
-  }//
-  
-  remarks.push_back( src_string );
-  m->set_remarks( remarks );
+    
+    remarks.push_back( src_string );
+    m->set_remarks( remarks );
+  }SPECUTILS_C_CATCH( )
 }
   
 
@@ -1750,9 +2119,12 @@ void SpecUtils_Measurement_set_gamma_counts( SpecUtils_Measurement *instance,
   if( !m )
     return;
   
-  shared_ptr<vector<float>> cc = counts ? make_shared<vector<float>>(counts, counts + nchannels)
-                                        : nullptr;
-  m->set_gamma_counts( cc, live_time, real_time );
+  try
+  {
+    shared_ptr<vector<float>> cc = counts ? make_shared<vector<float>>(counts, counts + nchannels)
+                                          : nullptr;
+    m->set_gamma_counts( cc, live_time, real_time );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -1768,8 +2140,11 @@ void SpecUtils_Measurement_set_neutron_counts( SpecUtils_Measurement *instance,
   if( !m )
     return;
   
-  const vector<float> nc = counts ? vector<float>(counts, counts + num_tubes) : vector<float>{};
-  m->set_neutron_counts( nc, neutron_live_time );
+  try
+  {
+    const vector<float> nc = counts ? vector<float>(counts, counts + num_tubes) : vector<float>{};
+    m->set_neutron_counts( nc, neutron_live_time );
+  }SPECUTILS_C_CATCH( )
 }//SpecUtils_Measurement_set_neutron_counts(...)
 
 
@@ -1789,27 +2164,20 @@ void SpecUtils_Measurement_set_title( SpecUtils_Measurement *instance,
                                 const char * const title )
 {
   auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
-  assert( m && title );
-  if( m )
-    m->set_title( title ? title : "" );
+  assert( m );
+  try
+  {
+    if( m )
+      m->set_title( title ? title : "" );
+  }SPECUTILS_C_CATCH( )
 }
   
 
-int64_t SpecUtils_Measurement_start_time_usecs( SpecUtils_Measurement *instance )
+int64_t SpecUtils_Measurement_start_time_usecs( const SpecUtils_Measurement * const instance )
 {
-  auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
+  auto m = reinterpret_cast<const SpecUtils::Measurement *>( instance );
   assert( m );
-  if( !m )
-    return 0;
-  
-  SpecUtils::time_point_t st = m->start_time();
-  if( SpecUtils::is_special(st) )
-    return 0;
-  
-  const SpecUtils::time_point_t epoch{};
-  const auto total_time = chrono::duration_cast<chrono::microseconds>(st - epoch);
-  
-  return total_time.count();
+  return m ? to_usecs_since_epoch( m->start_time() ) : int64_t(0);
 }
   
 
@@ -1831,15 +2199,20 @@ bool SpecUtils_Measurement_set_start_time_str( SpecUtils_Measurement *instance,
 {
   auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
   assert( m );
+  if( !m )
+    return false;
   
-  SpecUtils::time_point_t tp{};
-  if( start_time_str )
-    tp = SpecUtils::time_from_string( start_time_str );
-  
-  if( m )
+  try
+  {
+    // An unparsable (or NULL) string gives an invalid time, which clears the start time.
+    SpecUtils::time_point_t tp{};
+    if( start_time_str )
+      tp = SpecUtils::time_from_string( start_time_str );
+    
     m->set_start_time( tp );
-  
-  return m && !SpecUtils::is_special(tp);
+    
+    return !SpecUtils::is_special(tp);
+  }SPECUTILS_C_CATCH( false )
 }
   
 char SpecUtils_Measurement_pcf_tag( const SpecUtils_Measurement * const instance )
@@ -2008,8 +2381,11 @@ void SpecUtils_Measurement_set_detector_name( SpecUtils_Measurement *instance,
 {
   auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
   assert( m );
-  if( m )
-    m->set_detector_name( name ? name : "" );
+  try
+  {
+    if( m )
+      m->set_detector_name( name ? name : "" );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -2067,13 +2443,7 @@ int64_t SpecUtils_Measurement_position_time_microsec( const SpecUtils_Measuremen
 {
   auto m = reinterpret_cast<const SpecUtils::Measurement *>( instance );
   assert( m );
-  if( !m )
-    return 0;
-  
-  const SpecUtils::time_point_t &st = m->start_time();
-  const SpecUtils::time_point_t epoch{};
-  const auto total_time = chrono::duration_cast<chrono::microseconds>(st - epoch);
-  return static_cast<int64_t>( total_time.count() );
+  return m ? to_usecs_since_epoch( m->position_time() ) : int64_t(0);
 }
 
 
@@ -2091,7 +2461,10 @@ void SpecUtils_Measurement_set_position( SpecUtils_Measurement *instance,
   if( position_time_microsec )
     dt += std::chrono::microseconds( position_time_microsec );
   
-  m->set_position( longitude, latitude, dt );
+  try
+  {
+    m->set_position( longitude, latitude, dt );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -2178,10 +2551,11 @@ void SpecUtils_Measurement_set_remarks( SpecUtils_Measurement *instance,
   
   if( !m )
     return;
-  if( !remarks || (number_remarks == 0) )
-    m->set_remarks( {} );
-  else
-    m->set_remarks( vector<string>(remarks, remarks+number_remarks) );
+  
+  try
+  {
+    m->set_remarks( to_string_vector( remarks, number_remarks ) );
+  }SPECUTILS_C_CATCH( )
 }
 
 
@@ -2244,11 +2618,7 @@ bool SpecUtils_Measurement_combine_gamma_channels( SpecUtils_Measurement *instan
     if( !m )
       throw runtime_error( "null input" );
     m->combine_gamma_channels( nchannel );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_Measurement_combine_gamma_channels: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
@@ -2258,21 +2628,18 @@ bool SpecUtils_Measurement_rebin( SpecUtils_Measurement *instance,
                             const SpecUtils_CountedRef_EnergyCal * const cal_ptr )
 {
   auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
-  const shared_ptr<const SpecUtils::EnergyCalibration> *cal
-                    = reinterpret_cast<const shared_ptr<const SpecUtils::EnergyCalibration> *>( cal_ptr );
-  assert( m && cal );
+  const EnergyCalRef * const cal = to_cal_ref( cal_ptr );
   
   try
   {
+    if( !m )
+      throw runtime_error( "nullptr input measurement" );
     if( !cal )
       throw runtime_error( "nullptr input energy cal" );
     
+    CountedRefEnergyCals::instance().set_used_by_measurement( cal->get() );
     m->rebin( *cal );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_Measurement_rebin: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
@@ -2282,76 +2649,100 @@ bool SpecUtils_Measurement_set_energy_calibration( SpecUtils_Measurement *instan
                                              const SpecUtils_CountedRef_EnergyCal * const cal_ptr )
 {
   auto m = reinterpret_cast<SpecUtils::Measurement *>( instance );
-  const shared_ptr<const SpecUtils::EnergyCalibration> *cal
-                    = reinterpret_cast<const shared_ptr<const SpecUtils::EnergyCalibration> *>( cal_ptr );
-  assert( m && cal );
+  const EnergyCalRef * const cal = to_cal_ref( cal_ptr );
+  
   try
   {
+    if( !m )
+      throw runtime_error( "nullptr input measurement" );
     if( !cal )
       throw runtime_error( "nullptr input energy cal" );
     
+    CountedRefEnergyCals::instance().set_used_by_measurement( cal->get() );
     m->set_energy_calibration( *cal );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_Measurement_set_energy_calibration: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
 
 
-SpecUtils_EnergyCal *SpecUtils_EnergyCal_create()
+SpecUtils_EnergyCal *SpecUtils_EnergyCal_create( void )
 {
-  SpecUtils::EnergyCalibration *cal = new SpecUtils::EnergyCalibration();
-  return reinterpret_cast<SpecUtils_EnergyCal *>( cal );
+  try
+  {
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+    return reinterpret_cast<SpecUtils_EnergyCal *>( CallerOwnedEnergyCals::instance().add( cal ) );
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
 
 void SpecUtils_EnergyCal_destroy( SpecUtils_EnergyCal *instance )
 {
-  auto cal = reinterpret_cast<SpecUtils::EnergyCalibration *>( instance );
-  assert( cal );
-  if( cal )
-    delete cal;
+  if( !instance )
+    return;
+  
+  try
+  {
+    // Only calibrations the caller owns are de-allocated; the shared_ptr from the registry is the last owner.
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = CallerOwnedEnergyCals::instance().take( instance );
+    if( !cal )
+      log_error( __func__, "energy calibration is not owned by the caller (e.g., it was passed to"
+                " SpecUtils_EnergyCal_make_counted_ref, belongs to a Measurement, or was already destroyed)"
+                " - not de-allocating it." );
+  }SPECUTILS_C_CATCH( )
 }
 
 
-SpecUtils_CountedRef_EnergyCal *SpecUtils_CountedRef_EnergyCal_create()
+SpecUtils_CountedRef_EnergyCal *SpecUtils_CountedRef_EnergyCal_create( void )
 {
-  auto obj_ptr = new shared_ptr<SpecUtils::EnergyCalibration>();
-  *obj_ptr = make_shared<SpecUtils::EnergyCalibration>();
-  return reinterpret_cast<SpecUtils_CountedRef_EnergyCal *>( obj_ptr );
+  try
+  {
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+    CountedRefEnergyCals::instance().add( cal );
+    EnergyCalRef * const obj_ptr = new EnergyCalRef( cal );
+    return reinterpret_cast<SpecUtils_CountedRef_EnergyCal *>( obj_ptr );
+  }SPECUTILS_C_CATCH( nullptr )
 }
 
     
-void SpecUtils_CountedRef_EnergyCal_destroy( SpecUtils_CountedRef_EnergyCal *instance )
+void SpecUtils_CountedRef_EnergyCal_destroy( const SpecUtils_CountedRef_EnergyCal *instance )
 {
-  auto ptr = reinterpret_cast<shared_ptr<SpecUtils::EnergyCalibration> *>( instance );
-  assert( ptr );
-  if( ptr )
-    delete ptr;
+  delete to_cal_ref( instance ); //NULL is a no-op
 }
 
 
-const SpecUtils_EnergyCal *SpecUtils_EnergyCal_ptr_from_ref( SpecUtils_CountedRef_EnergyCal *instance )
+const SpecUtils_EnergyCal *SpecUtils_EnergyCal_ptr_from_ref( const SpecUtils_CountedRef_EnergyCal * const instance )
 {
-  shared_ptr<const SpecUtils::EnergyCalibration> *cal
-                = reinterpret_cast<shared_ptr<const SpecUtils::EnergyCalibration> *>( instance );
-  
-  return cal ? reinterpret_cast<const SpecUtils_EnergyCal *>(cal->get()) : nullptr;
+  const EnergyCalRef * const cal = to_cal_ref( instance );
+  return cal ? reinterpret_cast<const SpecUtils_EnergyCal *>( cal->get() ) : nullptr;
 }
    
 
 SpecUtils_CountedRef_EnergyCal *SpecUtils_EnergyCal_make_counted_ref( SpecUtils_EnergyCal *instance )
 {
-  auto ptr = reinterpret_cast<SpecUtils::EnergyCalibration *>( instance );
-  assert( ptr );
-  if( !ptr )
+  if( !instance )
     return nullptr;
   
-  auto obj_ptr = new shared_ptr<SpecUtils::EnergyCalibration>(ptr);
-  return reinterpret_cast<SpecUtils_CountedRef_EnergyCal *>( obj_ptr );
+  try
+  {
+    // Allocate the handle first, so a failure can not leave the calibration without an owner
+    unique_ptr<EnergyCalRef> ref( new EnergyCalRef() );
+    
+    // Re-use the caller-owned shared_ptr, so the calibration never gets a second owner.  Once taken, it is
+    //  no longer caller-owned, so it cant be destroyed.
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = CallerOwnedEnergyCals::instance().take( instance );
+    *ref = cal;
+    if( cal )
+      CountedRefEnergyCals::instance().add( cal );
+    else
+    {
+      log_error( __func__, "energy calibration is not owned by the caller (e.g., it was already passed to"
+                " this function, or belongs to a Measurement) - not making a counted reference." );
+      return nullptr;
+    }
+    
+    return reinterpret_cast<SpecUtils_CountedRef_EnergyCal *>( ref.release() );
+  }SPECUTILS_C_CATCH( nullptr )
 }
     
 
@@ -2450,21 +2841,44 @@ const float *SpecUtils_EnergyCal_channel_energies( const SpecUtils_EnergyCal * c
   return channel_energies ? channel_energies->data() : nullptr;
 }
     
-  /** Sets the polynomial coefficients, and non-linear deviation pairs for the energy calibration object.
-   
-   @param instance The `SpecUtils_EnergyCal` to modify.
-   @param num_channels The number of channels this energy calibration is for.
-   @param coeffs The array of polynomial energy calibration coefficients.
-   @param number_coeffs The number of entries in the `coeffs` array.  Must be at least two coefficients.
-   @param dev_pairs An array giving deviation pairs where the entries are energy followed by offset, e.g.,
-          for 3 deviations pairs, the entries in this array would be: [energy_0, offset_0, energy_1, offset_1, energy_2, offset_2]
-          May be `NULL`.
-   @param number_dev_pairs The number of deviation pairs in the `dev_pairs` array; that is the
-          `dev_pairs` array must have twice this many entries in it.
-   @returns If the energy calibration supplied is valid, and hence the `SpecUtils_EnergyCal` instance updated.
-            Will return false if coefficients or deviation pairs are invalid (e.g., not enough coefficients, NaN of Inf coefficients,
-            results in non monotonically increasing channel energies, or are otherwise unreasonable).
+namespace
+{
+  /** Returns the calibration to modify, or throws if the caller didnt create it, or it is used by a
+   Measurement and does not already have `num_channels` channels (see `CountedRefEnergyCals`).
    */
+  SpecUtils::EnergyCalibration *modifiable_cal( SpecUtils_EnergyCal *instance, const uint32_t num_channels )
+  {
+    if( !instance )
+      throw runtime_error( "nullptr passed in" );
+    
+    if( !CallerOwnedEnergyCals::instance().contains( instance )
+       && !CountedRefEnergyCals::instance().can_modify( instance, num_channels ) )
+      throw runtime_error( "energy calibration belongs to a Measurement, so can not be modified (or, if you"
+                          " created it, its number of channels can not be changed) - create a new one with"
+                          " SpecUtils_EnergyCal_create() instead." );
+    
+    return reinterpret_cast<SpecUtils::EnergyCalibration *>( instance );
+  }//modifiable_cal(...)
+  
+  
+  /** Converts the flat [energy_0, offset_0, energy_1, offset_1, ...] array to deviation pairs. */
+  vector<pair<float,float>> to_dev_pairs( const float * const dev_pairs, const uint32_t number_dev_pairs )
+  {
+    if( number_dev_pairs && !dev_pairs )
+      throw runtime_error( "dev_pairs is NULL but number_dev_pairs > 0" );
+    
+    vector<pair<float,float>> dev_pairs_vec( number_dev_pairs );
+    for( uint32_t i = 0; i < number_dev_pairs; ++i )
+    {
+      dev_pairs_vec[i].first = dev_pairs[2*i];
+      dev_pairs_vec[i].second = dev_pairs[2*i + 1];
+    }
+    
+    return dev_pairs_vec;
+  }//to_dev_pairs(...)
+}//namespace
+
+
 bool SpecUtils_EnergyCal_set_polynomial( SpecUtils_EnergyCal * instance,
                                      const uint32_t num_channels,
                                      const float *coeffs,
@@ -2472,30 +2886,17 @@ bool SpecUtils_EnergyCal_set_polynomial( SpecUtils_EnergyCal * instance,
                                      const float * const dev_pairs,
                                      const uint32_t number_dev_pairs )
 {
-  
   try
   {
-    auto ptr = reinterpret_cast<SpecUtils::EnergyCalibration *>( instance );
-    assert( ptr );
-    if( !ptr || !coeffs )
+    SpecUtils::EnergyCalibration * const ptr = modifiable_cal( instance, num_channels );
+    if( !coeffs )
       throw runtime_error( "nullptr passed in" );
     
     const vector<float> coeffsvec( coeffs, coeffs + number_coeffs );
-    vector<pair<float,float>> dev_pairs_vec( number_dev_pairs );
-    if( number_dev_pairs && !dev_pairs )
-      throw runtime_error( "dev_pairs is NULL but number_dev_pairs > 0" );
-    for( uint32_t i = 0; i < number_dev_pairs; ++i )
-    {
-      dev_pairs_vec[i].first = dev_pairs[2*i];
-      dev_pairs_vec[i].second = dev_pairs[2*i + 1];
-    }
-
+    const vector<pair<float,float>> dev_pairs_vec = to_dev_pairs( dev_pairs, number_dev_pairs );
+    
     ptr->set_polynomial( num_channels, coeffsvec, dev_pairs_vec );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_EnergyCal_set_polynomial: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
@@ -2510,27 +2911,15 @@ bool SpecUtils_EnergyCal_set_full_range_fraction( SpecUtils_EnergyCal * instance
 {
   try
   {
-    auto ptr = reinterpret_cast<SpecUtils::EnergyCalibration *>( instance );
-    assert( ptr );
-    if( !ptr || !coeffs )
+    SpecUtils::EnergyCalibration * const ptr = modifiable_cal( instance, num_channels );
+    if( !coeffs )
       throw runtime_error( "nullptr passed in" );
     
     const vector<float> coeffs_vec( coeffs, coeffs + num_coeffs );
-    vector<pair<float,float>> dev_pairs_vec( number_dev_pairs );
-    if( number_dev_pairs && !dev_pairs )
-      throw runtime_error( "dev_pairs is NULL but number_dev_pairs > 0" );
-    for( uint32_t i = 0; i < number_dev_pairs; ++i )
-    {
-      dev_pairs_vec[i].first = dev_pairs[2*i];
-      dev_pairs_vec[i].second = dev_pairs[2*i + 1];
-    }
-
+    const vector<pair<float,float>> dev_pairs_vec = to_dev_pairs( dev_pairs, number_dev_pairs );
+    
     ptr->set_full_range_fraction( num_channels, coeffs_vec, dev_pairs_vec );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_EnergyCal_set_full_range_fraction: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
@@ -2543,29 +2932,32 @@ bool SpecUtils_EnergyCal_set_lower_channel_energy( SpecUtils_EnergyCal * instanc
 {
   try
   {
-    auto ptr = reinterpret_cast<SpecUtils::EnergyCalibration *>( instance );
-    assert( ptr );
-    if( !ptr || !channel_energies )
+    SpecUtils::EnergyCalibration * const ptr = modifiable_cal( instance, num_channels );
+    if( !channel_energies )
       throw runtime_error( "nullptr passed in" );
     
     vector<float> coeffs( channel_energies, channel_energies + num_energies );
     ptr->set_lower_channel_energy( num_channels, std::move(coeffs) );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecUtils_EnergyCal_set_lower_channel_energy: " << e.what() << endl;
-    return false;
-  }
+  }SPECUTILS_C_CATCH( false )
   
   return true;
 }
 
 
+// The EnergyCalibration evaluation functions throw for an invalid calibration, or out-of-range input to a
+//  LowerChannelEdge calibration; the C API returns -999.9 for these cases.
 double SpecUtils_EnergyCal_channel_for_energy( const SpecUtils_EnergyCal * const instance,
                                            const double energy )
 {
   auto ptr = reinterpret_cast<const SpecUtils::EnergyCalibration *>( instance );
   assert( ptr );
-  return ptr ? ptr->channel_for_energy( energy ) : -999.9;
+  if( !ptr || !ptr->valid() )
+    return -999.9;
+  
+  try
+  {
+    return ptr->channel_for_energy( energy );
+  }SPECUTILS_C_CATCH( -999.9 )
 }
 
 
@@ -2574,14 +2966,26 @@ double SpecUtils_EnergyCal_energy_for_channel( const SpecUtils_EnergyCal * const
 {
   auto ptr = reinterpret_cast<const SpecUtils::EnergyCalibration *>( instance );
   assert( ptr );
-  return ptr ? ptr->energy_for_channel( channel ) : -999.9;
+  if( !ptr || !ptr->valid() )
+    return -999.9;
+  
+  try
+  {
+    return ptr->energy_for_channel( channel );
+  }SPECUTILS_C_CATCH( -999.9 )
 }
 
 float SpecUtils_EnergyCal_lower_energy( const SpecUtils_EnergyCal * const instance )
 {
   auto ptr = reinterpret_cast<const SpecUtils::EnergyCalibration *>( instance );
   assert( ptr );
-  return ptr ? ptr->lower_energy() : -999.9f;
+  if( !ptr || !ptr->valid() )
+    return -999.9f;
+  
+  try
+  {
+    return ptr->lower_energy();
+  }SPECUTILS_C_CATCH( -999.9f )
 }
 
   
@@ -2589,7 +2993,13 @@ float SpecUtils_EnergyCal_upper_energy( const SpecUtils_EnergyCal * const instan
 {
   auto ptr = reinterpret_cast<const SpecUtils::EnergyCalibration *>( instance );
   assert( ptr );
-  return ptr ? ptr->upper_energy() : -999.9f;
+  if( !ptr || !ptr->valid() )
+    return -999.9f;
+  
+  try
+  {
+    return ptr->upper_energy();
+  }SPECUTILS_C_CATCH( -999.9f )
 }
     
     

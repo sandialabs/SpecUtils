@@ -1,8 +1,10 @@
 package gov.sandia.specutils;
 
 /**
- * Portal-monitor occupancy state for a Measurement. Ordinal order MUST
- * match {@code SpecUtils_OccupancyStatus} in {@code SpecUtils_c.h}.
+ * Portal-monitor occupancy state for a Measurement.
+ * Each constant corresponds, by name, to an enumerator of the C enum
+ * {@code SpecUtils_OccupancyStatus} in {@code SpecUtils_c.h}; values are looked up from the native
+ * library, so the order here does not need to match the C enum.
  */
 public enum OccupancyStatus {
     NotOccupied,

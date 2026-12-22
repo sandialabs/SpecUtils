@@ -12,12 +12,18 @@ package gov.sandia.specutils.internal;
  * non-existent object; the JNI glue throws
  * {@link IllegalStateException} when it encounters one.
  *
- * Enums cross the boundary as their {@code ordinal()} value (a plain int);
- * the high-level wrapper classes convert them to/from the public Java
- * {@code enum} types.
+ * Enums cross the boundary as the value of the corresponding C enumerator
+ * (NOT the Java {@code ordinal()}, as which C enumerators exist depends on
+ * how the native library was built); use {@link #enumNativeValue} to look
+ * them up by name. The high-level wrapper classes do this conversion.
  *
- * Strings cross as {@code java.lang.String} and are converted to UTF-8
- * inside the glue (the C API requires UTF-8, even on Windows).
+ * Strings cross as {@code java.lang.String} and are converted to standard
+ * UTF-8 inside the glue (the C API requires UTF-8, even on Windows). Strings
+ * coming back from native code that are not valid UTF-8 (e.g., Latin-1 text
+ * from a spectrum file) have each invalid byte decoded as a Latin-1 character.
+ *
+ * No C++ exception escapes a native method; errors from the native library
+ * are raised as {@link gov.sandia.specutils.SpecUtilsException}.
  *
  * Primitive arrays ({@code float[]}, {@code int[]}, {@code String[]})
  * cross by copy — the glue uses {@code GetXxxArrayElements} /
@@ -40,6 +46,14 @@ public final class Native {
         // Triggers static initializer via classload.
     }
 
+    /**
+     * @param enumType simple name of the Java enum class (e.g. {@code "ParserType"}).
+     * @param constantName name of the enum constant (e.g. {@code "Auto"}).
+     * @return the value of the corresponding C enumerator, or -1 if this build
+     *         of the native library does not have it.
+     */
+    public static native int enumNativeValue(String enumType, String constantName);
+
     // ===================================================================
     //  SpecFile lifecycle
     // ===================================================================
@@ -57,13 +71,13 @@ public final class Native {
     /** @return {@code true} on success, {@code false} on failure. */
     public static native boolean specFileLoadFile(long handle, String filename);
 
-    /** @param parserTypeOrdinal ordinal of {@code gov.sandia.specutils.ParserType}. */
+    /** @param parserType native value of a {@code gov.sandia.specutils.ParserType}. */
     public static native boolean specFileLoadFileFromFormat(long handle, String filename,
-                                                            int parserTypeOrdinal);
+                                                            int parserType);
 
-    /** @param saveTypeOrdinal ordinal of {@code gov.sandia.specutils.SaveSpectrumAsType}. */
+    /** @param saveType native value of a {@code gov.sandia.specutils.SaveSpectrumAsType}. */
     public static native boolean specFileWriteToFile(long handle, String filename,
-                                                     int saveTypeOrdinal);
+                                                     int saveType);
 
     // ===================================================================
     //  SpecFile queries
@@ -121,7 +135,7 @@ public final class Native {
     public static native String specFileMeasurementLocationName(long handle);
     public static native String specFileMeasurementOperator(long handle);
 
-    /** @return ordinal of {@code gov.sandia.specutils.DetectorType}. */
+    /** @return native value of a {@code gov.sandia.specutils.DetectorType}. */
     public static native int specFileDetectorType(long handle);
     public static native String specFileInstrumentType(long handle);
     public static native String specFileManufacturer(long handle);
@@ -143,21 +157,28 @@ public final class Native {
                                                       String[] detectorNames);
 
     /**
-     * Transfers ownership of {@code measurementHandle} to the SpecFile on
-     * success. On failure the caller keeps ownership.
-     * @return {@code true} if the measurement was accepted.
+     * Transfers ownership of the (caller-owned) {@code measurementHandle} to
+     * the SpecFile.
+     * @return a new reference-counted handle to the measurement (release with
+     *         {@link #countedRefMeasurementDestroy}) if the file now holds it,
+     *         in which case the caller no longer owns {@code measurementHandle};
+     *         or -1 if the file holds it but no reference could be made (the
+     *         caller must forget {@code measurementHandle}). Throws
+     *         {@code SpecUtilsException} if it was not added, in which case
+     *         the caller still owns it.
      */
-    public static native boolean specFileAddMeasurement(long handle, long measurementHandle,
-                                                        boolean doCleanup);
+    public static native long specFileAddMeasurement(long handle, long measurementHandle,
+                                                     boolean doCleanup);
 
     /**
-     * Transfers ownership of the removed measurement back to the caller on
-     * success (though the C layer may destroy it internally — see
-     * SpecUtils_c.h).
+     * Removes a measurement from the file; the file releases its reference
+     * to it (a reference-counted handle to it stays valid).
+     * @return false if the file does not hold the measurement.
      */
     public static native boolean specFileRemoveMeasurement(long handle, long measurementHandle,
                                                            boolean doCleanup);
 
+    /** @return false (and removes nothing) if any measurement is not held by the file. */
     public static native boolean specFileRemoveMeasurements(long handle, long[] measurementHandles);
 
     public static native void specFileCleanup(long handle, boolean dontChangeSampleNumbers,
@@ -172,7 +193,7 @@ public final class Native {
     public static native void specFileSetMeasurementLocationName(long handle, String locationName);
     public static native void specFileSetInspection(long handle, String inspectionType);
     public static native void specFileSetInstrumentType(long handle, String instrumentType);
-    public static native void specFileSetDetectorType(long handle, int detectorTypeOrdinal);
+    public static native void specFileSetDetectorType(long handle, int detectorType);
     public static native void specFileSetManufacturer(long handle, String manufacturer);
     public static native void specFileSetInstrumentModel(long handle, String model);
     public static native void specFileSetInstrumentId(long handle, String serialNumber);
@@ -194,7 +215,7 @@ public final class Native {
     public static native boolean specFileSetMeasurementRemarks(long handle, String[] remarks,
                                                                long measurementHandle);
     public static native boolean specFileSetMeasurementSourceType(long handle,
-                                                                  int sourceTypeOrdinal,
+                                                                  int sourceType,
                                                                   long measurementHandle);
     public static native boolean specFileSetMeasurementPosition(long handle, double longitude,
                                                                 double latitude,
@@ -258,7 +279,9 @@ public final class Native {
     public static native float[] measurementEnergyBounds(long handle);
 
     /**
-     * Non-owning pointer to the Measurement's energy calibration.
+     * Non-owning pointer to the Measurement's energy calibration; only valid
+     * until the measurement's calibration is changed, or the measurement is
+     * de-allocated. Prefer {@link #measurementEnergyCalibrationRef}.
      * @return handle, or 0 if unset. Caller must NOT destroy.
      */
     public static native long measurementEnergyCalibrationPtr(long handle);
@@ -290,9 +313,9 @@ public final class Native {
     public static native void measurementSetDetectorName(long handle, String name);
     public static native float measurementSpeed(long handle);
 
-    /** @return ordinal of {@code gov.sandia.specutils.OccupancyStatus}. */
+    /** @return native value of a {@code gov.sandia.specutils.OccupancyStatus}. */
     public static native int measurementOccupancyStatus(long handle);
-    public static native void measurementSetOccupancyStatus(long handle, int ordinal);
+    public static native void measurementSetOccupancyStatus(long handle, int occupancyStatus);
 
     public static native boolean measurementHasGpsInfo(long handle);
     public static native double measurementLatitude(long handle);
@@ -306,11 +329,11 @@ public final class Native {
     public static native float measurementExposureRate(long handle);
     public static native String measurementDetectorType(long handle);
 
-    /** @return ordinal of {@code gov.sandia.specutils.QualityStatus}. */
+    /** @return native value of a {@code gov.sandia.specutils.QualityStatus}. */
     public static native int measurementQualityStatus(long handle);
-    /** @return ordinal of {@code gov.sandia.specutils.SourceType}. */
+    /** @return native value of a {@code gov.sandia.specutils.SourceType}. */
     public static native int measurementSourceType(long handle);
-    public static native void measurementSetSourceType(long handle, int ordinal);
+    public static native void measurementSetSourceType(long handle, int sourceType);
 
     public static native int measurementNumberRemarks(long handle);
     public static native String measurementRemark(long handle, int remarkIndex);
@@ -349,7 +372,7 @@ public final class Native {
      */
     public static native long energyCalMakeCountedRef(long energyCalHandle);
 
-    /** @return ordinal of {@code gov.sandia.specutils.EnergyCalType}. */
+    /** @return native value of a {@code gov.sandia.specutils.EnergyCalType}. */
     public static native int energyCalType(long handle);
     public static native boolean energyCalValid(long handle);
     public static native int energyCalNumberCoefficients(long handle);

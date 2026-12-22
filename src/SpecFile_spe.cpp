@@ -194,13 +194,33 @@ bool SpecFile::load_iaea_file( const std::string &filename )
       }//if( !file.read( &raw_data.front(), static_cast<streamsize>(filelen - 2) ) )
       
       
+      // Returns the UTF-16 code unit at byte i; bytes are read as unsigned, so values >= 0x80
+      //  are not sign-extended.
+      const auto code_unit = [&raw_data,is_utf16_little_endian]( const size_t i ) -> uint32_t {
+        const uint32_t first = static_cast<unsigned char>( raw_data[i] );
+        const uint32_t second = static_cast<unsigned char>( raw_data[i+1] );
+        return is_utf16_little_endian ? (first | (second << 8)) : (second | (first << 8));
+      };
+      
+      size_t nwide = 0;
       for( size_t i = 0; (i + 1) < raw_data.size(); i += 2 )
       {
-        wchar_t lower_byte = is_utf16_little_endian ? raw_data[i] : raw_data[i+1];
-        wchar_t upper_byte = is_utf16_little_endian ? raw_data[i+1] : raw_data[i];
-        wchar_t &val = wide_contents[i/2];
-        val = (lower_byte | (upper_byte << 8));
-      }
+        uint32_t val = code_unit( i );
+        
+        // A 32-bit wchar_t (i.e., not Windows) holds whole code points, so combine surrogate pairs
+        if( (sizeof(wchar_t) == 4) && (val >= 0xD800) && (val < 0xDC00) && ((i + 3) < raw_data.size()) )
+        {
+          const uint32_t low = code_unit( i + 2 );
+          if( (low >= 0xDC00) && (low < 0xE000) )
+          {
+            val = 0x10000 + ((val - 0xD800) << 10) + (low - 0xDC00);
+            i += 2;
+          }
+        }//if( high surrogate )
+        
+        wide_contents[nwide++] = static_cast<wchar_t>( val );
+      }//for( loop over UTF-16 code units )
+      wide_contents.resize( nwide );
       
       file_contents_utf8 = stringstream( convert_from_utf16_to_utf8(wide_contents) );
     }//end read wide and convert to utf-8
@@ -402,8 +422,10 @@ bool SpecFile::load_from_iaea( std::istream& istr )
         }//if( we dont have energy cal yet, and we do have bin_to_energy )
       }//if( nchannel > 1 )
       
+      // Reset per-record state, so it doesnt carry over to the next record
       cal_coeffs.clear();
       deviation_pairs.clear();
+      bin_to_energy.clear();
       
       if( neutrons_were_cps )
       {
@@ -416,6 +438,8 @@ bool SpecFile::load_from_iaea( std::istream& istr )
         {
           meas->remarks_.push_back( "Neutron counts is in counts per second (real time was zero, so could not determine gross counts)" );
         }
+        
+        neutrons_were_cps = false;
       }//if( neutrons_were_cps )
       
       if( location )
@@ -680,7 +704,7 @@ bool SpecFile::load_from_iaea( std::istream& istr )
           if( starts_with(line,"$") )
           {
             skip_getline = true;
-            break;
+            continue; //re-process this '$' line in the main loop; a `break` here would end parsing
           }//if( we have overrun the data section )
         }
       }else if( starts_with(line,"$MCA_CAL:")
@@ -767,7 +791,7 @@ bool SpecFile::load_from_iaea( std::istream& istr )
         if( starts_with(line,"$") )
         {
           skip_getline = true;
-          break;
+          continue; //re-process this '$' line in the main loop; a `break` here would end parsing
         }//if( we have overrun the data section )
 
         vector<float> parts;
@@ -953,14 +977,19 @@ bool SpecFile::load_from_iaea( std::istream& istr )
             SpecUtils::split_to_floats( line.c_str(), line.size(), parts );
             if( parts.size() > 7 )
             {
-              const int roinum     = static_cast<int>( parts[0] );
-              const int startbin   = static_cast<int>( parts[1] );
-              const int endbin     = static_cast<int>( parts[2] );
+              // Truncates like static_cast<int>, but without UB for NaN or out-of-range values
+              const auto to_int = []( const float val ) -> int {
+                return float_to_integral<int>( std::trunc(val) );
+              };
+              
+              const int roinum     = to_int( parts[0] );
+              const int startbin   = to_int( parts[1] );
+              const int endbin     = to_int( parts[2] );
               const float meanbin  = parts[3];
               const float fwhmbins = parts[4];
-              const int roiarea    = static_cast<int>( parts[5] );
-              const int peakarea   = static_cast<int>( parts[6] );
-              const int areauncert = static_cast<int>( parts[7] );
+              const int roiarea    = to_int( parts[5] );
+              const int peakarea   = to_int( parts[6] );
+              const int areauncert = to_int( parts[7] );
               
               char buffer[512];
               snprintf( buffer, sizeof(buffer),
@@ -1570,7 +1599,9 @@ bool SpecFile::load_from_iaea( std::istream& istr )
                                       + " vs " + std::to_string(meas->real_time_) + ")." );
           meas->neutron_counts_sum_ += neutron_counts;
           meas->neutron_counts_.push_back( neutron_counts );
-          assert( meas->neutron_live_time_ == 0.0f );
+          // We expect one of these sections per record; if there are more, sum their live times
+          if( meas->neutron_live_time_ != 0.0f )
+            parse_warnings_.push_back( "Multiple $FLIR_NEUTRON_SWMM sections in a record; summing their live times." );
           meas->neutron_live_time_ = std::max( meas->neutron_live_time_, 0.0f ); //jic
           meas->neutron_live_time_ += neutron_live_time;
         }
@@ -1837,7 +1868,8 @@ bool SpecFile::write_iaea_spe( ostream &output,
       for( size_t i = 0; i < counts.size(); ++i )
       {
         const float count = counts[i];
-        if( floorf(count) == count )
+        // Integral values (that fit in an int64_t, so not +-inf) are written as integers
+        if( (floorf(count) == count) && (fabsf(count) < 9.0E18f) )
         {
           // If we print as a float, then by default above 1.0E6 will print in scientific
           //  notation, which some other applications do not read in
@@ -1865,6 +1897,9 @@ bool SpecFile::write_iaea_spe( ostream &output,
           
         case EnergyCalType::LowerChannelEdge:
         case EnergyCalType::InvalidEquationType:
+          // coefficients() holds the channel energies for LowerChannelEdge - they are not
+          //  polynomial coefficients, so dont write them (as the CHN, SPC, and CNF writers do).
+          coefs.clear();
           break;
       }//switch( summed->energy_calibration_->type() )
     }//if( counts.size() )

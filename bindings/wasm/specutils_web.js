@@ -69,6 +69,7 @@ SpecUtilsAPI.prototype._initCwrap = function() {
 
   // Loading
   this._cwrap.loadFile = M.cwrap('SpecFile_load_file', 'number', ['number', 'string']);
+  this._cwrap.setFilename = M.cwrap('SpecUtils_SpecFile_set_filename', null, ['number', 'string']);
   this._cwrap.loadFromBuffer = M.cwrap('SpecUtils_load_from_buffer', 'number',
     ['number', 'number', 'number', 'string']);
 
@@ -157,8 +158,10 @@ SpecUtilsAPI.prototype.loadFile = function(fileBytes, filename) {
 
   // Write file to Emscripten's virtual filesystem (MEMFS), then load by path.
   // This avoids WASM heap issues with ALLOW_MEMORY_GROWTH (detached ArrayBuffer).
+  // The temp file keeps the original file extension, as the parser order is chosen by it.
   var M = this._Module;
-  var tmpPath = '/tmp/_specutils_input_' + Date.now();
+  var extMatch = /\.[A-Za-z0-9]{1,8}$/.exec(filename || '');
+  var tmpPath = '/tmp/_specutils_input_' + Date.now() + (extMatch ? extMatch[0] : '');
   M.FS.writeFile(tmpPath, fileBytes);
 
   var ok = this._cwrap.loadFile(this._specFilePtr, tmpPath);
@@ -171,8 +174,10 @@ SpecUtilsAPI.prototype.loadFile = function(fileBytes, filename) {
     throw new Error('Failed to parse spectrum file: ' + filename);
   }
 
-  // Remember the original filename (the C API returns the MEMFS temp path)
+  // The parsers record the (now deleted) MEMFS temp path as the filename, which would otherwise
+  //  end up in exported files; use the original filename instead.
   this._originalFilename = filename || '';
+  this._cwrap.setFilename(this._specFilePtr, this._originalFilename);
 
   return this.getFileInfo();
 };
@@ -527,7 +532,9 @@ function downloadFile(data, filename, mimeType) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(a.href);
+  // Revoking the URL synchronously can cancel the download in some browsers, so wait a moment.
+  var url = a.href;
+  setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 }
 
 
