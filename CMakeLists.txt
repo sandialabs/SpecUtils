@@ -30,6 +30,7 @@ option( SpecUtils_USE_SIMD "Use SIMD operations; i386/x64 only right now, and ve
 option( SpecUtils_ENABLE_EQUALITY_CHECKS "Enables the equal_enough(...) functions for comparing two spectrum files." OFF )  #code size is only reason to default to off, I think
 option( PERFORM_DEVELOPER_CHECKS "Performs additional computationally expensive tests during execution (requires linking to boost)" OFF )
 option( SpecUtils_SHARED_LIB "Whether to compile a shared, or static library" OFF )
+option( SpecUtils_BUILD_CONVERT "Builds the SpecUtilsConvert library, to convert/filter/sum files, including with a command line syntax (requires C++17)" OFF )
 
 
 set( SpecUtils_FLT_PARSE_METHOD "default_value" CACHE STRING [[How to parse lists of numbers.
@@ -42,8 +43,8 @@ set_property( CACHE SpecUtils_FLT_PARSE_METHOD PROPERTY STRINGS "FastFloat" "Fro
 
 # Determine how we should parse floats/ints - we'll prefer boost, if it has been found,
 # or else we'll look for `fast_float` if its around, then if the compiler supports
-#   `std::from_chars`, we'll use that.  Otherwise we'll default back to fast_floats
-#   and semi-offer to "Fetch" it.
+#   `std::from_chars`, we'll use that.  Otherwise we'll use fast_float if CMake has been
+#   allowed to "Fetch" it (SpecUtils_FETCH_FAST_FLOAT), or else we'll default to strtod.
 if( (NOT DEFAULT_NUMBER_PARSE_METHOD) AND Boost_FOUND )
   set( DEFAULT_NUMBER_PARSE_METHOD "boost" )
 endif( (NOT DEFAULT_NUMBER_PARSE_METHOD) AND Boost_FOUND )
@@ -67,10 +68,21 @@ if( NOT DEFAULT_NUMBER_PARSE_METHOD )
       set( DEFAULT_NUMBER_PARSE_METHOD "FromChars" )
     endif()
   endif( FAST_FLOAT_FILE_PATH )
+
+  if( NOT DEFAULT_NUMBER_PARSE_METHOD )
+    if( SpecUtils_FETCH_FAST_FLOAT )
+      set( DEFAULT_NUMBER_PARSE_METHOD "FastFloat" )
+    else( SpecUtils_FETCH_FAST_FLOAT )
+      set( DEFAULT_NUMBER_PARSE_METHOD "strtod" ) # Slowest, but always available
+    endif( SpecUtils_FETCH_FAST_FLOAT )
+  endif( NOT DEFAULT_NUMBER_PARSE_METHOD )
 endif( NOT DEFAULT_NUMBER_PARSE_METHOD )
 
 if( (NOT DEFINED SpecUtils_FLT_PARSE_METHOD OR SpecUtils_FLT_PARSE_METHOD STREQUAL "default_value") 
     AND DEFAULT_NUMBER_PARSE_METHOD )
+    if( DEFAULT_NUMBER_PARSE_METHOD STREQUAL "strtod" )
+      message( STATUS "SpecUtils is defaulting to strtod to parse numbers, which is slow - see SpecUtils_FLT_PARSE_METHOD" )
+    endif( DEFAULT_NUMBER_PARSE_METHOD STREQUAL "strtod" )
     set(SpecUtils_FLT_PARSE_METHOD ${DEFAULT_NUMBER_PARSE_METHOD} CACHE STRING "Choose an option" FORCE)
 endif()
 
@@ -206,7 +218,7 @@ if( SpecUtils_ENABLE_D3_CHART )
       set( ${D3_SUPPORT_FILE_MACRO_NAME}_ARR "const unsigned char ${D3_SUPPORT_FILE_MACRO_NAME}[] = { ${arrayValues} };")
       set( ${D3_SUPPORT_FILE_MACRO_NAME}_LEN "const size_t ${D3_SUPPORT_FILE_MACRO_NAME}_SIZE = ${arraySize};")
     else( SpecUtils_D3_SUPPORT_FILE_STATIC )
-       set( SpecUtils_D3_SCRIPTS_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE STRING "Directory to read D3 JS and CSS files from at runtime" )
+       set( SpecUtils_D3_SCRIPTS_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/d3_resources" CACHE STRING "Directory to read D3 JS and CSS files from at runtime" )
        # Normalize to forward slashes so the path embeds cleanly in a C string literal; a Windows
        #  path with backslashes would otherwise create invalid escape sequences (e.g. \U, \b).
        file( TO_CMAKE_PATH "${SpecUtils_D3_SCRIPTS_RUNTIME_DIR}" SpecUtils_D3_SCRIPTS_RUNTIME_DIR_CSTR )
@@ -406,6 +418,18 @@ endif( ANDROID )
 
 target_include_directories( SpecUtils PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
                             PRIVATE "${THIRD_PARTY_DIR}" )
+
+# A separate library, so programs and language bindings that dont need it, arent affected by it.
+if( SpecUtils_BUILD_CONVERT )
+  add_library( SpecUtilsConvert STATIC
+               SpecUtils/SpecFileConvert.h
+               SpecUtils/SpecFileConvertCli.h
+               src/SpecFileConvert.cpp
+               src/SpecFileConvertCli.cpp )
+  set_target_properties( SpecUtilsConvert PROPERTIES PREFIX "lib" CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON )
+  target_compile_features( SpecUtilsConvert PUBLIC cxx_std_17 )
+  target_link_libraries( SpecUtilsConvert PUBLIC SpecUtils )
+endif( SpecUtils_BUILD_CONVERT )
 
 if( SpecUtils_BUILD_REGRESSION_TEST )
   if( NOT SpecUtils_ENABLE_EQUALITY_CHECKS )

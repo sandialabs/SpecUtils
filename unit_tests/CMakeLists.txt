@@ -210,6 +210,15 @@ if( SpecUtils_ENABLE_URI_SPECTRA )
   )
 endif()
 
+if( SpecUtils_BUILD_CONVERT )
+  add_executable( test_spec_file_convert test_spec_file_convert.cpp )
+  target_link_libraries( test_spec_file_convert PRIVATE SpecUtilsConvert )
+  add_test(
+    NAME TestSpecFileConvert
+    COMMAND $<TARGET_FILE:test_spec_file_convert> ${COMMON_TEST_ARGS}
+  )
+endif( SpecUtils_BUILD_CONVERT )
+
 if( SpecUtils_C_BINDINGS )
   add_executable( test_c_interface test_c_interface.cpp )
   target_link_libraries( test_c_interface PRIVATE SpecUtils )
