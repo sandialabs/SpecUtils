@@ -5536,8 +5536,13 @@ namespace SpecUtils
     const rapidxml::xml_base<char> *det_type_node = XML_FIRST_ATTRIB(dose_data, "DetectorType");
     if( !det_type_node )
       det_type_node = XML_FIRST_NODE( dose_data, "DetectorType" );
-    
-    
+
+    // PGT/BNC SAM files have no DetectorType, but name the detector "gamma" or "neutron"; the "gamma"
+    //  node's <CountRate> and <Counts> are the gross gamma counts, so must not be taken as neutrons.
+    const rapidxml::xml_attribute<char> * const det_name_attrib = XML_FIRST_ATTRIB(dose_data, "Detector");
+    const bool is_gamma_count_data = !det_type_node && det_name_attrib
+                                     && XML_VALUE_ICOMPARE(det_name_attrib, "gamma");
+
     const rapidxml::xml_node<char> *total_dose_node = xml_first_node_nso( dose_data, "TotalDose", xmlns );
     if( total_dose_node )
     {
@@ -5571,7 +5576,7 @@ namespace SpecUtils
     }//if( dose_node && dose_node->value_size() )
     
     
-    if( count_node && count_node->value_size()
+    if( count_node && count_node->value_size() && !is_gamma_count_data
        && (!det_type_node || XML_VALUE_ICOMPARE(det_type_node, "Neutron")) )
     {
       try
