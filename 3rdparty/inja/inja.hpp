@@ -456,6 +456,8 @@ public:
 
 class ExpressionNode : public AstNode {
 public:
+  size_t depth {1}; // Changed from upstream inja: how many levels of nodes there are, from this one on
+
   explicit ExpressionNode(size_t pos): AstNode(pos) {}
 
   void accept(NodeVisitor& v) const override {
@@ -519,15 +521,16 @@ public:
   explicit FunctionNode(std::string_view name, size_t pos)
       : ExpressionNode(pos), precedence(8), associativity(Associativity::Left), operation(Op::Callback), name(name), number_args(0) {}
   explicit FunctionNode(Op operation, size_t pos): ExpressionNode(pos), operation(operation), number_args(1) {
+    // Changed from upstream inja: the same order as Jinja and Python, that is, from last to first: or, and, not, comparisons, + -, * / %, ^
     switch (operation) {
     case Op::Not: {
       number_args = 1;
-      precedence = 4;
+      precedence = 3;
       associativity = Associativity::Left;
     } break;
     case Op::And: {
       number_args = 2;
-      precedence = 1;
+      precedence = 2;
       associativity = Associativity::Left;
     } break;
     case Op::Or: {
@@ -537,67 +540,67 @@ public:
     } break;
     case Op::In: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::Equal: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::NotEqual: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::Greater: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::GreaterEqual: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::Less: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::LessEqual: {
       number_args = 2;
-      precedence = 2;
+      precedence = 4;
       associativity = Associativity::Left;
     } break;
     case Op::Add: {
       number_args = 2;
-      precedence = 3;
+      precedence = 5;
       associativity = Associativity::Left;
     } break;
     case Op::Subtract: {
       number_args = 2;
-      precedence = 3;
+      precedence = 5;
       associativity = Associativity::Left;
     } break;
     case Op::Multiplication: {
       number_args = 2;
-      precedence = 4;
+      precedence = 6;
       associativity = Associativity::Left;
     } break;
     case Op::Division: {
       number_args = 2;
-      precedence = 4;
+      precedence = 6;
       associativity = Associativity::Left;
     } break;
     case Op::Power: {
       number_args = 2;
-      precedence = 5;
+      precedence = 7;
       associativity = Associativity::Right;
     } break;
     case Op::Modulo: {
       number_args = 2;
-      precedence = 4;
+      precedence = 6;
       associativity = Associativity::Left;
     } break;
     case Op::AtId: {
@@ -914,6 +917,7 @@ struct ParserConfig {
 struct RenderConfig {
   bool throw_at_missing_includes {true};
   bool html_autoescape {false};
+  bool default_replaces_empty {false}; // Changed from upstream inja: whether `default` also replaces null and empty values
 };
 
 } // namespace inja
@@ -1108,8 +1112,11 @@ class Lexer {
 
     pos = tok_start + 1;
     if (std::isalpha(ch)) {
-      minus_state = MinusState::Operator;
-      return scan_id();
+      // Changed from upstream inja: after these words a "-" is the sign of a number, unlike after a value
+      const Token tok = scan_id();
+      const bool before_value = (tok.text == "and" || tok.text == "or" || tok.text == "not" || tok.text == "in" || tok.text == "if");
+      minus_state = before_value ? MinusState::Number : MinusState::Operator;
+      return tok;
     }
 
     const MinusState current_minus_state = minus_state;
@@ -1121,9 +1128,11 @@ class Lexer {
     case '+':
       return make_token(Token::Kind::Plus);
     case '-':
-      if (current_minus_state == MinusState::Operator) {
+      // Changed from upstream inja: only a "-" right before a digit is a sign, and a "-" after the number is an operator again
+      if (current_minus_state == MinusState::Operator || pos >= m_in.size() || !std::isdigit(static_cast<unsigned char>(m_in[pos]))) {
         return make_token(Token::Kind::Minus);
       }
+      minus_state = MinusState::Operator;
       return scan_number();
     case '*':
       return make_token(Token::Kind::Times);
@@ -1337,6 +1346,7 @@ public:
         return make_token(Token::Kind::Text);
       }
       pos += open_start;
+      minus_state = MinusState::Number; // Changed from upstream inja: nothing is before the expression or statement that may follow
 
       // try to match one of the opening sequences, and get the close
       const std::string_view open_str = m_in.substr(pos);
@@ -1498,8 +1508,41 @@ class Parser {
   std::stack<ForStatementNode*> for_statement_stack;
   std::stack<BlockStatementNode*> block_statement_stack;
 
+  // Changed from upstream inja: limit how deep expressions and statements are nested, as each level uses some of the stack,
+  // when parsing, rendering, or deleting them, and a thread may only have 512 kB of it
+  static constexpr size_t max_expression_depth {100}; // Parentheses and arguments of functions
+  static constexpr size_t max_tree_depth {200};       // These, and also operators and pipes, e.g. "1 + 1 + 1" has three levels
+  static constexpr size_t max_statement_depth {1000};
+  size_t expression_depth {0};
+
   void throw_parser_error(const std::string& message) const {
     INJA_THROW(ParserError(message, lexer.current_position()));
+  }
+
+  void check_tree_depth(size_t depth) const {
+    if (depth > max_tree_depth) {
+      throw_parser_error("expression is nested too deeply, or has too many operators");
+    }
+  }
+
+  // An "else if" is within the "if" before it, and a loop uses about eight times the stack of the other statements
+  void check_statement_depth() const {
+    if (if_statement_stack.size() + block_statement_stack.size() + 8 * for_statement_stack.size() > max_statement_depth) {
+      throw_parser_error("statements are nested too deeply");
+    }
+  }
+
+  // Changed from upstream inja: only the innermost statement that is still open can be ended, or have an "else"
+  void check_innermost_statement(const std::string_view end_word) const {
+    std::string_view expected {"endif"};
+    if (!for_statement_stack.empty() && current_block == &for_statement_stack.top()->body) {
+      expected = "endfor";
+    } else if (!block_statement_stack.empty() && current_block == &block_statement_stack.top()->block) {
+      expected = "endblock";
+    }
+    if (expected != end_word) {
+      throw_parser_error("expected '" + std::string(expected) + "', got '" + tok.describe() + "'");
+    }
   }
 
   void get_next_token() {
@@ -1523,6 +1566,16 @@ class Parser {
     arguments.emplace_back(std::make_shared<LiteralNode>(data_text, data_text.data() - content_ptr));
   }
 
+  void add_function(Arguments &arguments, const std::shared_ptr<FunctionNode> &function) {
+    for (const auto& argument : function->arguments) {
+      if (function->depth <= argument->depth) {
+        function->depth = argument->depth + 1;
+      }
+    }
+    check_tree_depth(function->depth);
+    arguments.emplace_back(function);
+  }
+
   void add_operator(Arguments &arguments, OperatorStack &operator_stack) {
     auto function = operator_stack.top();
     operator_stack.pop();
@@ -1535,7 +1588,7 @@ class Parser {
       function->arguments.insert(function->arguments.begin(), arguments.back());
       arguments.pop_back();
     }
-    arguments.emplace_back(function);
+    add_function(arguments, function);
   }
 
   void add_to_template_storage(const std::filesystem::path& path, std::string& template_name) {
@@ -1561,7 +1614,13 @@ class Parser {
 
           auto include_template = Template(text);
           template_storage.emplace(template_name, include_template);
-          parse_into_template(template_storage[template_name], template_name);
+          try {
+            parse_into_template(template_storage[template_name], template_name);
+          } catch (...) {
+            // Changed from upstream inja: dont leave a partly parsed template for the next use of the environment
+            template_storage.erase(template_name);
+            throw;
+          }
           return;
         } else if (!config.include_callback) {
           INJA_THROW(FileError("failed accessing file at '" + template_name + "'"));
@@ -1595,6 +1654,10 @@ class Parser {
   }
 
   std::shared_ptr<ExpressionNode> parse_expression(Template& tmpl) {
+    if (++expression_depth > max_expression_depth) {
+      throw_parser_error("expression is nested too deeply");
+    }
+
     size_t current_bracket_level {0};
     size_t current_brace_level {0};
     Arguments arguments;
@@ -1620,12 +1683,14 @@ class Parser {
           literal_start = tok.text;
         }
         current_bracket_level += 1;
+        check_tree_depth(current_bracket_level + current_brace_level);
       } break;
       case Token::Kind::LeftBrace: {
         if (current_brace_level == 0 && current_bracket_level == 0) {
           literal_start = tok.text;
         }
         current_brace_level += 1;
+        check_tree_depth(current_bracket_level + current_brace_level);
       } break;
       case Token::Kind::RightBracket: {
         if (current_bracket_level == 0) {
@@ -1687,7 +1752,7 @@ class Parser {
           if (function_data.operation == FunctionStorage::Operation::Callback) {
             func->callback = function_data.callback;
           }
-          arguments.emplace_back(func);
+          add_function(arguments, func);
 
           // Variables
         } else {
@@ -1771,7 +1836,8 @@ class Parser {
         }
         auto function_node = std::make_shared<FunctionNode>(operation, tok.text.data() - tmpl.content.c_str());
 
-        while (!operator_stack.empty() &&
+        // `not` has no value to its left, so doesnt complete the operators before it (changed from upstream inja)
+        while (operation != FunctionStorage::Operation::Not && !operator_stack.empty() &&
                ((operator_stack.top()->precedence > function_node->precedence) ||
                 (operator_stack.top()->precedence == function_node->precedence && function_node->associativity == FunctionNode::Associativity::Left))) {
           add_operator(arguments, operator_stack);
@@ -1809,7 +1875,14 @@ class Parser {
           throw_parser_error("expected function name, got '" + tok.describe() + "'");
         }
         auto func = std::make_shared<FunctionNode>(tok.text, tok.text.data() - tmpl.content.c_str());
+        // Changed from upstream inja: the value may be the member of an object, e.g. "at(Files, 0).name | upper"
+        while (!operator_stack.empty() && operator_stack.top()->operation == FunctionStorage::Operation::AtId) {
+          add_operator(arguments, operator_stack);
+        }
         // add first parameter as last value from arguments
+        if (arguments.empty()) {
+          throw_parser_error("expected a value before '|'");
+        }
         func->number_args += 1;
         func->arguments.emplace_back(arguments.back());
         arguments.pop_back();
@@ -1839,7 +1912,7 @@ class Parser {
         if (function_data.operation == FunctionStorage::Operation::Callback) {
           func->callback = function_data.callback;
         }
-        arguments.emplace_back(func);
+        add_function(arguments, func);
       } break;
       default:
         goto break_loop;
@@ -1860,6 +1933,7 @@ class Parser {
     } else if (arguments.size() > 1) {
       throw_parser_error("malformed expression");
     }
+    expression_depth -= 1;
     return expr;
   }
 
@@ -1867,6 +1941,8 @@ class Parser {
     if (tok.kind != Token::Kind::Id) {
       return false;
     }
+
+    check_statement_depth();
 
     if (tok.text == static_cast<decltype(tok.text)>("if")) {
       get_next_token();
@@ -1884,7 +1960,11 @@ class Parser {
       if (if_statement_stack.empty()) {
         throw_parser_error("else without matching if");
       }
+      check_innermost_statement("endif");
       auto& if_statement_data = if_statement_stack.top();
+      if (if_statement_data->has_false_statement) {
+        throw_parser_error("expected 'endif', got a second 'else'");
+      }
       get_next_token();
 
       if_statement_data->has_false_statement = true;
@@ -1908,6 +1988,7 @@ class Parser {
       if (if_statement_stack.empty()) {
         throw_parser_error("endif without matching if");
       }
+      check_innermost_statement("endif");
 
       // Nested if statements
       while (if_statement_stack.top()->is_nested) {
@@ -1942,6 +2023,7 @@ class Parser {
       if (block_statement_stack.empty()) {
         throw_parser_error("endblock without matching block");
       }
+      check_innermost_statement("endblock");
 
       auto& block_statement_data = block_statement_stack.top();
       get_next_token();
@@ -1997,6 +2079,7 @@ class Parser {
       if (for_statement_stack.empty()) {
         throw_parser_error("endfor without matching for");
       }
+      check_innermost_statement("endfor");
 
       auto& for_statement_data = for_statement_stack.top();
       get_next_token();
@@ -2029,6 +2112,7 @@ class Parser {
       }
 
       const std::string key = static_cast<std::string>(tok.text);
+      check_tree_depth(1 + std::count(key.begin(), key.end(), '.'));
       get_next_token();
 
       auto set_statement_node = std::make_shared<SetStatementNode>(key, tok.text.data() - tmpl.content.c_str());
@@ -2062,6 +2146,9 @@ class Parser {
         }
         if (!for_statement_stack.empty()) {
           throw_parser_error("unmatched for");
+        }
+        if (!block_statement_stack.empty()) {
+          throw_parser_error("unmatched block");
         }
       }
         current_block = nullptr;
@@ -2224,6 +2311,11 @@ class Renderer : public NodeVisitor {
 
   bool break_rendering {false};
 
+  // Changed from upstream inja: limit how deep templates include, or extend, each other, and how deep blocks are within each other;
+  // two templates may each have the blocks of the other within its own
+  static constexpr size_t max_template_depth {50};
+  size_t template_depth {0};
+
   static bool truthy(const json* data) {
     if (data->is_boolean()) {
       return data->get<bool>();
@@ -2290,6 +2382,40 @@ class Renderer : public NodeVisitor {
     auto result_ptr = std::make_shared<json>(result);
     data_tmp_stack.push_back(result_ptr);
     data_eval_stack.push(result_ptr.get());
+  }
+
+  // Changed from upstream inja: a whole number, as an integer unless it is too large for one
+  void make_whole_number_result(const double result) {
+    if (std::fabs(result) < 9.2e18) {
+      make_result(static_cast<json::number_integer_t>(result));
+    } else {
+      make_result(result);
+    }
+  }
+
+  // Changed from upstream inja: the remainder of a number that may be beyond the range of an integer; also, dividing the smallest
+  // integer by -1 would end the program on some processors.  The divisor must not be zero.
+  static json::number_integer_t get_remainder(const json* value, const json::number_integer_t divisor) {
+    if (value->is_number_float() && std::fabs(value->get<double>()) >= 9.2e18) {
+      return static_cast<json::number_integer_t>(std::fmod(value->get<double>(), static_cast<double>(divisor)));
+    }
+    const auto number = value->get<json::number_integer_t>();
+    return (divisor == -1) ? 0 : (number % divisor);
+  }
+
+  // Changed from upstream inja: the argument of functions that need at least one element
+  const json* get_non_empty_argument(const FunctionNode& node) {
+    const json* result = get_arguments<1>(node)[0];
+    if (result->empty()) {
+      throw_renderer_error("argument of '" + node.name + "' is empty", node);
+    }
+    return result;
+  }
+
+  void check_template_depth(const AstNode& node) {
+    if (template_depth >= max_template_depth) {
+      throw_renderer_error("templates or blocks are within each other too deeply", node);
+    }
   }
 
   template <size_t N, size_t N_start = 0, bool throw_not_found = true> std::array<const json*, N> get_arguments(const FunctionNode& node) {
@@ -2465,8 +2591,7 @@ class Renderer : public NodeVisitor {
     case Op::Power: {
       const auto args = get_arguments<2>(node);
       if (args[0]->is_number_integer() && args[1]->get<const json::number_integer_t>() >= 0) {
-        const auto result = static_cast<json::number_integer_t>(std::pow(args[0]->get<const json::number_integer_t>(), args[1]->get<const json::number_integer_t>()));
-        make_result(result);
+        make_whole_number_result(std::pow(args[0]->get<const json::number_integer_t>(), args[1]->get<const json::number_integer_t>()));
       } else {
         const auto result = std::pow(args[0]->get<const json::number_float_t>(), args[1]->get<const json::number_integer_t>());
         make_result(result);
@@ -2474,18 +2599,20 @@ class Renderer : public NodeVisitor {
     } break;
     case Op::Modulo: {
       const auto args = get_arguments<2>(node);
-      make_result(args[0]->get<const json::number_integer_t>() % args[1]->get<const json::number_integer_t>());
+      const auto divisor = args[1]->get<const json::number_integer_t>();
+      if (divisor == 0) {
+        throw_renderer_error("division by zero", node);
+      }
+      make_result(get_remainder(args[0], divisor));
     } break;
     case Op::AtId: {
-      const auto container = get_arguments<1, 0, false>(node)[0];
-      node.arguments[1]->accept(*this);
-      if (not_found_stack.empty()) {
+      // Changed from upstream inja: the name is only looked for in the container, and may be of a nested element
+      const auto container = get_arguments<1>(node)[0];
+      const auto id_node = dynamic_cast<const DataNode*>(node.arguments[1].get());
+      if (!id_node) {
         throw_renderer_error("could not find element with given name", node);
       }
-      const auto id_node = not_found_stack.top();
-      not_found_stack.pop();
-      data_eval_stack.pop();
-      data_eval_stack.push(&container->at(id_node->name));
+      data_eval_stack.push(&container->at(id_node->ptr));
     } break;
     case Op::At: {
       const auto args = get_arguments<2>(node);
@@ -2497,21 +2624,25 @@ class Renderer : public NodeVisitor {
     } break;
     case Op::Capitalize: {
       auto result = get_arguments<1>(node)[0]->get<json::string_t>();
-      result[0] = static_cast<char>(::toupper(result[0]));
-      std::transform(result.begin() + 1, result.end(), result.begin() + 1, [](char c) { return static_cast<char>(::tolower(c)); });
+      if (!result.empty()) {
+        result[0] = static_cast<char>(::toupper(result[0]));
+        std::transform(result.begin() + 1, result.end(), result.begin() + 1, [](char c) { return static_cast<char>(::tolower(c)); });
+      }
       make_result(std::move(result));
     } break;
     case Op::Default: {
       const auto test_arg = get_arguments<1, 0, false>(node)[0];
-      data_eval_stack.push((test_arg != nullptr) ? test_arg : get_arguments<1, 1>(node)[0]);
+      const bool is_empty = test_arg && config.default_replaces_empty &&
+                            (test_arg->empty() || (test_arg->is_string() && test_arg->get_ref<const json::string_t&>().empty()));
+      data_eval_stack.push((test_arg && !is_empty) ? test_arg : get_arguments<1, 1>(node)[0]);
     } break;
     case Op::DivisibleBy: {
       const auto args = get_arguments<2>(node);
       const auto divisor = args[1]->get<const json::number_integer_t>();
-      make_result((divisor != 0) && (args[0]->get<const json::number_integer_t>() % divisor == 0));
+      make_result((divisor != 0) && (get_remainder(args[0], divisor) == 0));
     } break;
     case Op::Even: {
-      make_result(get_arguments<1>(node)[0]->get<const json::number_integer_t>() % 2 == 0);
+      make_result(get_remainder(get_arguments<1>(node)[0], 2) == 0);
     } break;
     case Op::Exists: {
       auto&& name = get_arguments<1>(node)[0]->get_ref<const json::string_t&>();
@@ -2523,7 +2654,7 @@ class Renderer : public NodeVisitor {
       make_result(args[0]->find(name) != args[0]->end());
     } break;
     case Op::First: {
-      const auto result = &get_arguments<1>(node)[0]->front();
+      const auto result = &get_non_empty_argument(node)->front();
       data_eval_stack.push(result);
     } break;
     case Op::Float: {
@@ -2533,7 +2664,7 @@ class Renderer : public NodeVisitor {
       make_result(std::stoi(get_arguments<1>(node)[0]->get_ref<const json::string_t&>()));
     } break;
     case Op::Last: {
-      const auto result = &get_arguments<1>(node)[0]->back();
+      const auto result = &get_non_empty_argument(node)->back();
       data_eval_stack.push(result);
     } break;
     case Op::Length: {
@@ -2550,17 +2681,17 @@ class Renderer : public NodeVisitor {
       make_result(std::move(result));
     } break;
     case Op::Max: {
-      const auto args = get_arguments<1>(node);
-      const auto result = std::max_element(args[0]->begin(), args[0]->end());
+      const auto arg = get_non_empty_argument(node);
+      const auto result = std::max_element(arg->begin(), arg->end());
       data_eval_stack.push(&(*result));
     } break;
     case Op::Min: {
-      const auto args = get_arguments<1>(node);
-      const auto result = std::min_element(args[0]->begin(), args[0]->end());
+      const auto arg = get_non_empty_argument(node);
+      const auto result = std::min_element(arg->begin(), arg->end());
       data_eval_stack.push(&(*result));
     } break;
     case Op::Odd: {
-      make_result(get_arguments<1>(node)[0]->get<const json::number_integer_t>() % 2 != 0);
+      make_result(get_remainder(get_arguments<1>(node)[0], 2) != 0);
     } break;
     case Op::Range: {
       std::vector<int> result(get_arguments<1>(node)[0]->get<const json::number_integer_t>());
@@ -2578,7 +2709,7 @@ class Renderer : public NodeVisitor {
       const auto precision = args[1]->get<const json::number_integer_t>();
       const double result = std::round(args[0]->get<const json::number_float_t>() * std::pow(10.0, precision)) / std::pow(10.0, precision);
       if (precision == 0) {
-        make_result(static_cast<int>(result));
+        make_whole_number_result(result);
       } else {
         make_result(result);
       }
@@ -2622,14 +2753,15 @@ class Renderer : public NodeVisitor {
     case Op::Super: {
       const auto args = get_argument_vector(node);
       const size_t old_level = current_level;
-      const size_t level_diff = (args.size() == 1) ? args[0]->get<int>() : 1;
+      const int level_diff = (args.size() == 1) ? args[0]->get<int>() : 1;
       const size_t level = current_level + level_diff;
 
       if (block_statement_stack.empty()) {
         throw_renderer_error("super() call is not within a block", node);
       }
 
-      if (level < 1 || level > template_stack.size() - 1) {
+      // Changed from upstream inja: a block can not show itself, nor one of the templates that extend it, as this would not end
+      if (level_diff < 1 || level > template_stack.size() - 1) {
         throw_renderer_error("level of super() call does not match parent templates (between 1 and " + std::to_string(template_stack.size() - 1) + ")", node);
       }
 
@@ -2765,7 +2897,9 @@ class Renderer : public NodeVisitor {
   }
 
   void visit(const IncludeStatementNode& node) override {
+    check_template_depth(node);
     auto sub_renderer = Renderer(config, template_storage, function_storage);
+    sub_renderer.template_depth = template_depth + 1;
     const auto included_template_it = template_storage.find(node.file);
     if (included_template_it != template_storage.end()) {
       sub_renderer.render_to(*output_stream, included_template_it->second, *data_input, &additional_data);
@@ -2777,8 +2911,11 @@ class Renderer : public NodeVisitor {
   void visit(const ExtendsStatementNode& node) override {
     const auto included_template_it = template_storage.find(node.file);
     if (included_template_it != template_storage.end()) {
+      check_template_depth(node);
       const Template* parent_template = &included_template_it->second;
+      template_depth += 1;
       render_to(*output_stream, *parent_template, *data_input, &additional_data);
+      template_depth -= 1;
       break_rendering = true;
     } else if (config.throw_at_missing_includes) {
       throw_renderer_error("extends '" + node.file + "' not found", node);
@@ -2791,9 +2928,12 @@ class Renderer : public NodeVisitor {
     current_template = template_stack.front();
     const auto block_it = current_template->block_storage.find(node.name);
     if (block_it != current_template->block_storage.end()) {
+      check_template_depth(node);
+      template_depth += 1;
       block_statement_stack.emplace_back(&node);
       block_it->second->block.accept(*this);
       block_statement_stack.pop_back();
+      template_depth -= 1;
     }
     current_level = old_level;
     current_template = template_stack.back();
@@ -2914,6 +3054,11 @@ public:
   /// Sets whether we'll automatically perform HTML escape
   void set_html_autoescape(bool will_escape) {
     render_config.html_autoescape = will_escape;
+  }
+
+  /// Sets whether the `default` function also replaces null and empty values, and not only missing ones (changed from upstream inja)
+  void set_default_replaces_empty(bool replaces_empty) {
+    render_config.default_replaces_empty = replaces_empty;
   }
 
   Template parse(std::string_view input) {

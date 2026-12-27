@@ -36,6 +36,39 @@ using namespace std;
 
 namespace
 {
+  /** Replaces the words for degrees, minutes, and seconds, which may be plural, with spaces.
+
+   The "s" of "secs" must not be left, as it would be taken as South, but the "S" of "15.2secS" is South.  "SECS" could be either, so
+   is taken as the plural, which means the coordinate will not be used if there is no other direction.
+   */
+  string remove_deg_min_sec_words( const string &str )
+  {
+    const string words[] = { "degree", "minute", "second", "deg", "min", "sec" };
+
+    string answer;
+    for( size_t pos = 0; pos < str.size(); )
+    {
+      const string * const word = std::find_if( std::begin(words), std::end(words), [&str,pos]( const string &w ) -> bool {
+        return SpecUtils::iequals_ascii( str.substr(pos, w.size()), w );
+      } );
+
+      if( word == std::end(words) )
+      {
+        answer += str[pos];
+        ++pos;
+        continue;
+      }
+
+      answer += ' ';
+      pos += word->size();
+      const bool has_s = (pos < str.size())
+                 && ((str[pos] == 's') || ((str[pos] == 'S') && isupper(static_cast<unsigned char>(str[pos-1]))));
+      if( has_s && !SpecUtils::iequals_ascii( str.substr(pos, 5), "south" ) )
+        ++pos;
+    }//for( size_t pos = 0; pos < str.size(); )
+
+    return answer;
+  }//string remove_deg_min_sec_words( const string &str )
 }//namespace
 
 namespace SpecUtils
@@ -207,6 +240,15 @@ void compress_to_counted_zeros( const std::vector<float> &input, std::vector<flo
   
 double conventional_lat_or_long_str_to_flt( std::string input )
 {
+  char direction = '\0';
+  return conventional_lat_or_long_str_to_flt( input, direction );
+}//conventional_lat_or_long_str_to_flt(...)
+
+
+double conventional_lat_or_long_str_to_flt( std::string input, char &direction )
+{
+  direction = '\0';
+  
   // Turn the degree/minute/second symbols (and any other punctuation) into spaces, but keep the
   //  decimal point, so "25°47\"17.820' N" becomes "25 47 17.820 N".
   for( size_t i = 0; i < input.size(); ++i )
@@ -225,16 +267,34 @@ double conventional_lat_or_long_str_to_flt( std::string input )
   if( npar == 4 )
   {
     const double value = degress + (minutes/60.0) + (seconds/3600.0);
-    switch( std::toupper( static_cast<unsigned char>(dir) ) )
+    direction = static_cast<char>( std::toupper( static_cast<unsigned char>(dir) ) );
+    switch( direction )
     {
       case 'N': case 'E': return value;
       case 'S': case 'W': return -value;
-      default: break;
+      default: direction = '\0'; break;
     }
   }//if( npar == 4 )
   
   return -999.9;
-};//conventional_lat_or_long_str_to_flt(...)
+}//conventional_lat_or_long_str_to_flt(...)
+
+
+bool conventional_lat_and_long_strs_to_flt( const std::string &first, const std::string &second, double &lat, double &lon )
+{
+  char first_dir, second_dir;
+  lat = conventional_lat_or_long_str_to_flt( first, first_dir );
+  lon = conventional_lat_or_long_str_to_flt( second, second_dir );
+  
+  const auto is_latitude = []( const char dir ) -> bool { return (dir == 'N') || (dir == 'S'); };
+  if( !first_dir || !second_dir || (is_latitude(first_dir) == is_latitude(second_dir)) )
+    return false;
+  
+  if( !is_latitude(first_dir) )
+    std::swap( lat, lon );
+  
+  return (valid_longitude(lon) && valid_latitude(lat));
+}//conventional_lat_and_long_strs_to_flt(...)
   
   
 bool valid_longitude( const double longitude )
@@ -275,29 +335,12 @@ bool parse_deg_min_sec_lat_lon( const char *str, const size_t len,
       if( !isalnum(static_cast<unsigned char>(lonstr[i])) && lonstr[i]!='.' )
         lonstr[i] = ' ';
     
-    ireplace_all( latstr, "degree", " " );
-    ireplace_all( latstr, "minute", " " );
-    ireplace_all( latstr, "second", " " );
-    ireplace_all( lonstr, "degree", " " );
-    ireplace_all( lonstr, "minute", " " );
-    ireplace_all( lonstr, "second", " " );
-    ireplace_all( latstr, "deg", " " );
-    ireplace_all( latstr, "min", " " );
-    ireplace_all( latstr, "sec", " " );
-    ireplace_all( lonstr, "deg", " " );
-    ireplace_all( lonstr, "min", " " );
-    ireplace_all( lonstr, "sec", " " );
+    latstr = remove_deg_min_sec_words( latstr );
+    lonstr = remove_deg_min_sec_words( lonstr );
     ireplace_all( latstr, "  ", " " );
     ireplace_all( lonstr, "  ", " " );
     
-    lat = conventional_lat_or_long_str_to_flt( latstr );
-    lon = conventional_lat_or_long_str_to_flt( lonstr );
-    
-    //cerr << "latstr='" << latstr << "'-->" << lat << endl;
-    //cerr << "lonstr='" << lonstr << "'-->" << lon << endl;
-    
-    return (SpecUtils::valid_longitude(lon)
-            && SpecUtils::valid_latitude(lat));
+    return conventional_lat_and_long_strs_to_flt( latstr, lonstr, lat, lon );
   }//if( pos != end )
   
   return false;

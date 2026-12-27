@@ -697,8 +697,9 @@ size_t file_size( const std::string &path )
   return static_cast<size_t>(file.tellg());
 #else
   // Doesnt work in Win XP
-  struct _stat st;
-  if( _wstat( wpath.c_str(), &st) < 0 )
+  //  (`_wstat` only has 32 bits for the size, so fails for files over 2 GB)
+  struct __stat64 st;
+  if( _wstat64( wpath.c_str(), &st) < 0 )
     return 0;
 
   if( S_ISDIR(st.st_mode) )
@@ -941,6 +942,17 @@ vector<std::string> recursive_ls_internal_windows( const std::string &sourcedir,
 #endif  //#ifdef _WIN32
 
  
+#ifndef _WIN32
+/** Returns if `dir` is the directory `path`, or one that `path` is in; both must be canonical paths. */
+bool is_same_or_parent_dir( const string &dir, const string &path )
+{
+  // "/a/b" is not a parent of "/a/bc"
+  return SpecUtils::starts_with( path, dir.c_str() )
+         && ((path.size() == dir.size()) || (path[dir.size()] == '/') || (dir == "/"));
+}//bool is_same_or_parent_dir( const string &dir, const string &path )
+#endif
+
+ 
 #if( PERFORM_DEVELOPER_CHECKS && CHECK_RECURSIVE_LS_AGAINST_BOOST )
 vector<std::string> recursive_ls_internal_boost( const std::string &sourcedir,
                                                   file_match_function_t match_fcn,
@@ -1014,7 +1026,7 @@ vector<std::string> recursive_ls_internal_boost( const std::string &sourcedir,
             resvedpath = p.parent_path() / resvedpath;
           resvedpath = boost::filesystem::canonical( resvedpath );
           auto pcanon = boost::filesystem::canonical( p.parent_path() );
-          if( SpecUtils::starts_with( pcanon.string<string>(), resvedpath.string<string>().c_str() ) )
+          if( is_same_or_parent_dir( resvedpath.string<string>(), pcanon.string<string>() ) )
             continue;
         }catch(...)
         {
@@ -1080,7 +1092,7 @@ int check_if_symlink_is_to_parent( const string &filename )
   
   //Check if symlink is relative or absolute, and if relative
   string linkfull;
-  if( linkname[0] == '.' )
+  if( linkname[0] != '/' )
     linkfull = SpecUtils::append_path( SpecUtils::parent_path(filename), &(linkname[0]) );
   else
     linkfull = &(linkname[0]);
@@ -1106,7 +1118,7 @@ int check_if_symlink_is_to_parent( const string &filename )
     return -1;
   }
   
-  if( SpecUtils::starts_with(parentpath, linkpath) )
+  if( is_same_or_parent_dir( linkpath, parentpath ) )
     return 1;
   
   return 0;

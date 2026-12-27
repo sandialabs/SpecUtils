@@ -283,6 +283,42 @@ TEST_CASE( "TestNonAsciiTitleAndModelStrings" )
 }//TEST_CASE( TestNonAsciiTitleAndModelStrings )
 
 
+TEST_CASE( "TestPercentAndPlusInStrings" )
+{
+  UrlSpectrum spec;
+  spec.m_source_type = SpecUtils::SourceType::Foreground;
+  spec.m_model = "Det+X %41";
+  spec.m_serial_number = "SN+1%42";
+  spec.m_title = "A+B 25% %20x";
+  spec.m_live_time = 300.0f;
+  spec.m_real_time = 301.1f;
+  spec.m_channel_data = { 0, 10 , 30, 80, 99, 3421231, 323, 0, 0, 0, 341134, 1, 1, 1 };
+
+  const uint8_t encode_opts[] = {
+    0x0,
+    EncodeOptions::NoDeflate | EncodeOptions::NoBaseXEncoding,
+    EncodeOptions::NoDeflate | EncodeOptions::NoBaseXEncoding | EncodeOptions::CsvChannelData,
+    EncodeOptions::NoDeflate | EncodeOptions::NoBaseXEncoding | EncodeOptions::CsvChannelData | EncodeOptions::NoZeroCompressCounts
+  };
+
+  for( const uint8_t encode_options : encode_opts )
+  {
+    vector<string> encoded;
+    REQUIRE_NOTHROW( encoded = url_encode_spectra( {spec}, encode_options, 1 ) );
+    REQUIRE( encoded.size() == 1 );
+
+    vector<UrlSpectrum> decoded;
+    REQUIRE_NOTHROW( decoded = decode_spectrum_urls( { url_decode( encoded[0] ) } ) );
+    REQUIRE( decoded.size() == 1 );
+
+    CAPTURE( static_cast<int>(encode_options) );
+    CHECK_EQ( decoded[0].m_model, spec.m_model );
+    CHECK_EQ( decoded[0].m_serial_number, spec.m_serial_number );
+    CHECK_EQ( decoded[0].m_title, spec.m_title );
+  }
+}//TEST_CASE( TestPercentAndPlusInStrings )
+
+
 TEST_CASE( "MultiUriSpectrum" )
 {
   UrlSpectrum spec;

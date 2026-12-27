@@ -27,6 +27,7 @@
 #include <limits>
 #include <sstream>
 #include <ostream>
+#include <algorithm>
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
@@ -435,6 +436,115 @@ Gain (keV / Chan)      :  -3.00000e+00
   //       could/should also add tests for other calibration types
 
 }//TEST_CASE( testCALpFile )
+
+
+TEST_CASE( "CALp numbers must be complete" )
+{
+  // Reads a CALp file, with the text for the gain, and for the first exact energy (if not empty)
+  const auto read_cal = []( const string &gain, const string &energy ) -> shared_ptr<EnergyCalibration> {
+    string contents = "#PeakEasy CALp File Ver:  4.00\r\nOffset (keV)           :  0.0\r\nGain (keV / Chan)      :  " + gain + "\r\n";
+    if( !energy.empty() )
+      contents += "Exact Energies         :  4\r\n" + energy + "\r\n3.0\r\n4.0\r\n5.5\r\n";
+    stringstream input( contents + "#END\r\n" );
+    string det_name;
+    return SpecUtils::energy_cal_from_CALp_file( input, 4, det_name );
+  };
+
+  for( const string gain : { "3", "3.0", "+3.0", "\t3.00000e+00 ", "3.0 keV" } )
+  {
+    shared_ptr<EnergyCalibration> cal;
+    CHECK_NOTHROW( cal = read_cal( gain, "" ) );
+    REQUIRE( cal );
+    CHECK_EQ( cal->coefficients().at(1), 3.0f );
+  }
+
+  // A decimal comma, or a mistyped number, used to be cut off to 3
+  for( const string gain : { "3,05", "3.0xyz", "3.0.5", "keV", "" } )
+    CHECK_THROWS_AS( read_cal( gain, "" ), std::exception );
+
+  CHECK_NOTHROW( read_cal( "0.0", "1.5" ) );
+  CHECK_THROWS_AS( read_cal( "0.0", "1,5" ), std::exception );
+}//TEST_CASE( "CALp numbers must be complete" )
+
+
+TEST_CASE( "CALp lines that can not be read" )
+{
+  const string header = "#PeakEasy CALp File Ver:  4.00\r\n";
+  const string start = header + "Offset (keV)           :  1.0\r\nGain (keV / Chan)      :  3.0\r\n";
+  const string pairs = "Deviation Pairs        :  1\r\n661 -20\r\n";
+  
+  string det_name;
+  const auto read_cal = [&det_name]( const string &contents ) -> shared_ptr<EnergyCalibration> {
+    stringstream input( contents );
+    return SpecUtils::energy_cal_from_CALp_file( input, 1024, det_name );
+  };
+
+  // Comments, notes, lines with other labels, an empty detector name, and a missing "#END" of the last calibration, are all fine
+  for( const string extra : { "", "# A comment, for a CALp file\r\n", "Made by hand\r\n", "Notes:\r\n", "Notes: none\r\n",
+                              "Detector Name :\r\n" } )
+  {
+    for( const string end : { "#END\r\n", "" } )
+    {
+      CAPTURE( extra );
+      shared_ptr<EnergyCalibration> cal;
+      CHECK_NOTHROW( cal = read_cal( start + extra + pairs + "2nd Order Coef : 1e-4\r\n" + end ) );
+      REQUIRE( cal );
+      CHECK( cal->coefficients() == vector<float>{ 1.0f, 3.0f, 1.0E-4f } );
+      CHECK_EQ( cal->deviation_pairs().size(), 1 );
+      CHECK( det_name.empty() );
+    }
+  }
+
+  // A missing ':' or value, and more deviation pairs than the file says
+  for( const string bad : { "2nd Order Coef  1e-4\r\n", "2nd Order Coef :\r\n", "Detector Name  Aa1\r\n",
+                            "Deviation Pairs  1\r\n661 -20\r\n", "661 -20\r\n" } )
+  {
+    CAPTURE( bad );
+    CHECK_THROWS_AS( read_cal( start + bad + "#END\r\n" ), std::exception );
+    CHECK_THROWS_AS( read_cal( start + pairs + bad + "#END\r\n" ), std::exception );
+  }
+
+  // The first calibration doesnt have an "#END"
+  const string second = "Offset (keV) : 0\r\nGain (keV / Chan) : 2.5\r\n#END\r\n";
+  CHECK_THROWS_AS( read_cal( start + pairs + header + second ), std::exception );
+  CHECK_THROWS_AS( read_cal( "#CALp File\r\n" + second.substr( 0, second.find( "#END" ) ) + "#CALp File\r\n" + second ), std::exception );
+
+  // Multiple calibrations in one file are still read one after the other
+  stringstream input( start + pairs + "Detector Name : Aa1\r\n#END\r\n\r\n" + header + "Detector Name : Ba1\r\n" + second );
+  shared_ptr<EnergyCalibration> cal;
+  CHECK_NOTHROW( cal = SpecUtils::energy_cal_from_CALp_file( input, 1024, det_name ) );
+  CHECK_EQ( det_name, "Aa1" );
+  CHECK_NOTHROW( cal = SpecUtils::energy_cal_from_CALp_file( input, 1024, det_name ) );
+  CHECK_EQ( det_name, "Ba1" );
+  REQUIRE( cal );
+  CHECK( cal->coefficients() == vector<float>{ 0.0f, 2.5f } );
+  CHECK( cal->deviation_pairs().empty() );
+}//TEST_CASE( "CALp lines that can not be read" )
+
+
+TEST_CASE( "CALp exact energies keep channel widths" )
+{
+  const size_t num_channels = 16384;
+  vector<float> energies( num_channels + 1 );
+  for( size_t i = 0; i <= num_channels; ++i )
+    energies[i] = static_cast<float>( 0.7321*i + 1.0E-7*i*i );
+
+  auto cal = make_shared<EnergyCalibration>();
+  cal->set_lower_channel_energy( num_channels, energies );
+
+  stringstream file;
+  REQUIRE( SpecUtils::write_CALp_file( file, cal, "" ) );
+
+  string det_name;
+  shared_ptr<EnergyCalibration> read_cal;
+  CHECK_NOTHROW( read_cal = SpecUtils::energy_cal_from_CALp_file( file, num_channels, det_name ) );
+  REQUIRE( read_cal );
+
+  // The upper energy of the last channel isnt in the file
+  const vector<float> &result = *read_cal->channel_energies();
+  REQUIRE_EQ( result.size(), energies.size() );
+  CHECK( std::equal( begin(energies), end(energies) - 1, begin(result) ) );
+}//TEST_CASE( "CALp exact energies keep channel widths" )
 
 
 TEST_CASE( "fit_poly_energy_cal_from_points" )

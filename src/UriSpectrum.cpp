@@ -219,6 +219,7 @@ string email_encode_internal( const T &url )
 // If we arent gzipping, and not base-45 encoding, and using channel data as ascii, then
 //  we will make sure this URL can be encoded as a QR in ASCII mode, we will URL-encode
 //  all non-base-45 characters.
+// '%' and '+' are base-45 characters, but have a meaning to `url_decode`, so are encoded too.
 // Note: The result of this encoding, will also get URL encoded, which is less than ideal
 //       but its just a few extra bytes.
 string url_encode_non_base45( const string &input )
@@ -226,7 +227,8 @@ string url_encode_non_base45( const string &input )
   string answer;
   for( const char val : input )
   {
-    if( std::find( begin(sm_base45_chars), end(sm_base45_chars), val ) == end(sm_base45_chars) )
+    if( (val == '%') || (val == '+')
+       || (std::find( begin(sm_base45_chars), end(sm_base45_chars), val ) == end(sm_base45_chars)) )
     {
       unsigned char c = (unsigned char)val;
       answer += '%';

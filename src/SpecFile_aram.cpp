@@ -324,6 +324,7 @@ bool SpecFile::load_from_aram( std::istream &input )
         remarks_.push_back( remark );
     }//for( const auto &remark : begin_remarks )
     
+    // The files the examples are from have the two labels the other way around, but the direction letters tell which one is which
     if( lon_str.size() && lat_str.size() )
     {
       double lat, lon;

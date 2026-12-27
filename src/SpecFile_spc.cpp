@@ -651,10 +651,8 @@ bool SpecFile::load_from_iaea_spc( std::istream &input )
           const string latstr = trim_copy( line.substr(0,pos) );
           const string lonstr = trim_copy( line.substr(pos+1) );
           
-          const double lat = conventional_lat_or_long_str_to_flt( latstr );
-          const double lon = conventional_lat_or_long_str_to_flt( lonstr );
-          
-          if( valid_latitude(lat) && valid_longitude(lon) )
+          double lat, lon;
+          if( conventional_lat_and_long_strs_to_flt( latstr, lonstr, lat, lon ) )
           {
             auto loc = make_shared<LocationState>();
             // Take our best guess that these GPS coordinates are for the instrument.
@@ -2963,10 +2961,8 @@ bool SpecFile::load_from_binary_spc( std::istream &input )
     
     if( longitudeStr.size() && latitudeStr.size() )
     {
-      const double lat = conventional_lat_or_long_str_to_flt(latitudeStr);
-      const double lon = conventional_lat_or_long_str_to_flt(longitudeStr);
-      
-      if( valid_latitude(lat) && valid_longitude(lon) )
+      double lat, lon;
+      if( conventional_lat_and_long_strs_to_flt( latitudeStr, longitudeStr, lat, lon ) )
       {
         shared_ptr<LocationState> location;
         if( meas->location_ )

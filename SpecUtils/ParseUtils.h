@@ -70,7 +70,7 @@ namespace  SpecUtils
 
   
   /** Parses strings similar to "25°47\"17.820' N / 80°19\"25.500' W" into
-   latitude and longitude.
+   latitude and longitude.  Which of the two is the latitude is told by the direction letters.
    
    Not currently super-well implemented, or incredibly robust, but good enough
    for a few spectrum file formats encountered.
@@ -90,6 +90,19 @@ namespace  SpecUtils
    @return on success returns parsed value, or on failure returns -999.9
    */
   double conventional_lat_or_long_str_to_flt( std::string input );
+  
+  /** Same as above, but also gives the direction letter, in upper case ('N', 'S', 'E', or 'W'), or '\0' on failure. */
+  double conventional_lat_or_long_str_to_flt( std::string input, char &direction );
+  
+  
+  /** Parses a latitude and a longitude, in either order, with #conventional_lat_or_long_str_to_flt.
+   
+   The direction letters tell which one is which, as some files have the two, or their labels, the other way around.
+   
+   @return false if there is not one of each, or they are out of range
+   */
+  bool conventional_lat_and_long_strs_to_flt( const std::string &first, const std::string &second,
+                                              double &lat, double &lon );
   
   
   /** Checks if abs(latitude) is less or equal to 90. */

@@ -2106,6 +2106,34 @@ shared_ptr<EnergyCalibration> energy_cal_from_CALp_file( std::istream &input,
     // Note that Full Range Fraction is an InterSpec specific extension
     vector<float> poly_coefs( 6, 0.0f ), frf_coefs( 5, 0.0f );
     
+    // Reads a number, that may have a note after it, but no other text directly attached to it; e.g., only the "3" of "3,05"
+    //  would be used otherwise.
+    const auto parse_number = []( const char * const data, const size_t len, float &value ) -> bool {
+      string word( data, len );
+      SpecUtils::trim( word );
+      word = word.substr( 0, word.find_first_of( " \t" ) );
+      
+      vector<float> values;
+      if( !SpecUtils::split_to_floats( word, values ) || (values.size() != 1) )
+        return false;
+      
+      // Parsing as a double gives the closest float, which parsing as a float doesnt always do.
+      double number = 0.0;
+      if( !SpecUtils::parse_double( word.c_str(), word.size(), number ) )
+        return false;
+      value = static_cast<float>( number );
+      return true;
+    };//parse_number lambda
+    
+    // What the lines with information we use start with.
+    const char * const labels[] = { "Offset", "Gain", "2nd Order", "3rd Order", "4th Order", "5th Order",
+      "FRF Offset", "FRF Gain", "FRF 2nd Order", "FRF 3rd Order", "FRF 4th Order",
+      "Deviation Pairs", "Exact Energies", "Detector Name"
+    };
+    
+    bool found_label = false;
+    const string first_line = SpecUtils::trim_copy( line );
+    
     while( SpecUtils::safe_get_line( input, line, 2*1024 ) )
     {
       SpecUtils::trim( line );
@@ -2113,60 +2141,75 @@ shared_ptr<EnergyCalibration> energy_cal_from_CALp_file( std::istream &input,
       if( SpecUtils::istarts_with( line, "#END") )
         break;
       
+      // Dont mix this calibration with the next one in the file.
+      if( found_label && ((line == first_line) || SpecUtils::icontains( line, "CALp File Ver" )) )
+        throw runtime_error( "The #END line is missing before the next calibration" );
+      
       if( line.empty() || line[0] == '#' )
         continue;
       
-      // Make sure there is a ':' character, and its not the last character in the line
+      const bool is_label = std::any_of( begin(labels), end(labels), [&line]( const char * const label ){
+        return SpecUtils::starts_with( line, label );
+      } );
+      found_label |= is_label;
+      
       const size_t semi_pos = line.find( ':' );
-      if( (semi_pos == string::npos) || ((semi_pos + 1) >= line.size()) )
-        break;
+      if( semi_pos == string::npos )
+      {
+        // Notes are skipped, but dont silently leave out part of the calibration; e.g., if the ':' is missing, or there are
+        //  more deviation pairs than the file says.
+        vector<float> numbers;
+        if( is_label || SpecUtils::split_to_floats( line, numbers ) )
+          throw runtime_error( "Invalid line '" + line + "'" );
+        continue;
+      }//if( semi_pos == string::npos )
       
       const char *data_start = line.c_str() + semi_pos + 1;
       const size_t data_len = line.length() - semi_pos - 1;
       
       if( SpecUtils::starts_with( line, "Offset") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, poly_coefs[0] ) )
+        if( !parse_number( data_start, data_len, poly_coefs[0] ) )
           throw runtime_error( "Invalid offset" );
       }else if( SpecUtils::starts_with( line, "Gain") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, poly_coefs[1] ) )
+        if( !parse_number( data_start, data_len, poly_coefs[1] ) )
           throw runtime_error( "Invalid gain" );
       }else if( SpecUtils::starts_with( line, "2nd Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, poly_coefs[2] ) )
+        if( !parse_number( data_start, data_len, poly_coefs[2] ) )
           throw runtime_error( "Invalid 2nd Order" );
       }else if( SpecUtils::starts_with( line, "3rd Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, poly_coefs[3] ) )
+        if( !parse_number( data_start, data_len, poly_coefs[3] ) )
           throw runtime_error( "Invalid 3rd Order" );
       }else if( SpecUtils::starts_with( line, "4th Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, poly_coefs[4] ) )
+        if( !parse_number( data_start, data_len, poly_coefs[4] ) )
           throw runtime_error( "Invalid 4th Order" );
       }else if( SpecUtils::starts_with( line, "5th Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, poly_coefs[5] ) )
+        if( !parse_number( data_start, data_len, poly_coefs[5] ) )
           throw runtime_error( "Invalid 5th Order" );
       }else if( SpecUtils::starts_with( line, "FRF Offset") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, frf_coefs[0] ) )
+        if( !parse_number( data_start, data_len, frf_coefs[0] ) )
           throw runtime_error( "Invalid FRF Offset" );
       }else if( SpecUtils::starts_with( line, "FRF Gain") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, frf_coefs[1] ) )
+        if( !parse_number( data_start, data_len, frf_coefs[1] ) )
           throw runtime_error( "Invalid FRF Gain" );
       }else if( SpecUtils::starts_with( line, "FRF 2nd Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, frf_coefs[2] ) )
+        if( !parse_number( data_start, data_len, frf_coefs[2] ) )
           throw runtime_error( "Invalid FRF 2nd Order" );
       }else if( SpecUtils::starts_with( line, "FRF 3rd Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, frf_coefs[3] ) )
+        if( !parse_number( data_start, data_len, frf_coefs[3] ) )
           throw runtime_error( "Invalid FRF 3rd Order" );
       }else if( SpecUtils::starts_with( line, "FRF 4th Order") )
       {
-        if( !SpecUtils::parse_float( data_start, data_len, frf_coefs[4] ) )
+        if( !parse_number( data_start, data_len, frf_coefs[4] ) )
           throw runtime_error( "Invalid FRF 4th Order" );
       }else if( SpecUtils::starts_with( line, "Deviation Pairs") )
       {
@@ -2208,7 +2251,7 @@ shared_ptr<EnergyCalibration> energy_cal_from_CALp_file( std::istream &input,
           SpecUtils::trim( line );
           
           float value;
-          if( !SpecUtils::parse_float( line.c_str(), line.size(), value ) )
+          if( !parse_number( line.c_str(), line.size(), value ) )
             throw runtime_error( "Invalid exact energy given: " + line );
           
           exact_energies.push_back( value );
@@ -2381,7 +2424,8 @@ bool write_CALp_file( std::ostream &output, const shared_ptr<const EnergyCalibra
       output << "Exact Energies         :  " << nchan << eol_char;
       for( size_t i = 0; i < nchan; ++i )
       {
-        snprintf( buffer, sizeof(buffer), "%1.5e", energies[i] );
+        // Use enough digits to get the same floats back, or else the widths of the channels change
+        snprintf( buffer, sizeof(buffer), "%1.8e", energies[i] );
         output << buffer << eol_char;
       }
       

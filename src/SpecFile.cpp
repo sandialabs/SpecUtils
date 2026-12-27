@@ -1032,13 +1032,13 @@ float Measurement::gamma_channel_lower( const size_t channel ) const
   assert( energy_calibration_ );
   const shared_ptr<const vector<float>> &energies = energy_calibration_->channel_energies();
   
-  if( !energies )
+  if( !energies || energies->empty() )
     throw std::runtime_error( "gamma_channel_lower: channel energies not defined" );
     
   if( channel >= energies->size() )
     throw std::runtime_error( "gamma_channel_lower: requesting larger channel ("
                              + std::to_string(channel) + ") than available ("
-                             + std::to_string(energies->size()) + ")" );
+                             + std::to_string(energies->size() - 1) + ")" );
   
   return energies->operator[]( channel );
 }//float gamma_channel_lower( const size_t channel ) const
@@ -1055,13 +1055,13 @@ float Measurement::gamma_channel_upper( const size_t channel ) const
   assert( energy_calibration_ );
   const shared_ptr<const vector<float>> &energies = energy_calibration_->channel_energies();
   
-  if( !energies || (energies->size() < 2) || ((channel+1) >= energies->size()) )
+  if( !energies || (energies->size() < 2) )
     throw std::runtime_error( "gamma_channel_upper: channel energies not defined" );
   
   if( (channel+1) >= energies->size() )
     throw std::runtime_error( "gamma_channel_upper: requesting larger channel ("
                              + std::to_string(channel) + ") than available ("
-                             + std::to_string(energies->size()) + ")" );
+                             + std::to_string(energies->size() - 1) + ")" );
   
   return (*energies)[channel+1];
 }//float gamma_channel_upper( const size_t channel ) const
@@ -1085,8 +1085,13 @@ float Measurement::gamma_channel_width( const size_t channel ) const
   assert( energy_calibration_ );
   const shared_ptr<const vector<float>> &energies = energy_calibration_->channel_energies();
   
-  if( !energies || (energies->size() < 2) || ((channel+1) >= energies->size()) )
+  if( !energies || (energies->size() < 2) )
     throw std::runtime_error( "gamma_channel_width: channel energies not defined" );
+  
+  if( (channel+1) >= energies->size() )
+    throw std::runtime_error( "gamma_channel_width: requesting larger channel ("
+                             + std::to_string(channel) + ") than available ("
+                             + std::to_string(energies->size() - 1) + ")" );
   
   return (*energies)[channel+1] - (*energies)[channel];
 }//float gamma_channel_width( const size_t channel ) const

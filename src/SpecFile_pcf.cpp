@@ -855,12 +855,12 @@ bool SpecFile::write_pcf( std::ostream &outputstrm ) const
           snprintf( buffer, sizeof(buffer), fmt, value );
           
           string answer = buffer;
-          // Trim trailing zeros
+          // Trim trailing zeros, but not the ones of an exponent (e.g., "1.5E-10")
           // Note that `point` may not be '.'!!
           //    const char point = std::use_facet< std::numpunct<char> >(std::cout.getloc()).decimal_point();
           const char point = '.';
           const size_t dec_pos = answer.find(point);
-          if( (dec_pos != 0) && (dec_pos != string::npos) )
+          if( (dec_pos != 0) && (dec_pos != string::npos) && (answer.find('E') == string::npos) )
           {
             while( (answer.size() > dec_pos) && ((answer.back() == '0') || (answer.back() == point)))
               answer = answer.substr(0,answer.size() - 1);
