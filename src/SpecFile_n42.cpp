@@ -9503,6 +9503,8 @@ namespace SpecUtils
     const rapidxml::xml_node<char> *nuc_ana_node = XML_FIRST_NODE( analysis_node, "NuclideAnalysis" );
     if( !nuc_ana_node )
       nuc_ana_node = XML_FIRST_NODE(analysis_node, "NuclideAnalysisResults");
+    if( !nuc_ana_node )
+      nuc_ana_node = XML_FIRST_NODE(analysis_node, "NuclideAnalysisResult"); //FLIR identiFINDER R225 (software 225.25.2)
     
     if( !nuc_ana_node )
     {
