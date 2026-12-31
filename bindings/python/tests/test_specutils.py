@@ -364,21 +364,28 @@ class TestBindingRegressions(unittest.TestCase):
             big.writeToStream(FailingWriter(), big.sampleNumbers(), big.detectorNames(),
                               SpecUtils.SaveSpectrumAsType.N42_2012)
 
-        # An error on the very last write must be reported too
-        class FailLastWrite(io.BytesIO):
-            def __init__(self, fail_from):
-                super().__init__()
+        # An error on the very last write must be reported too.
+        #  The output is only counted, and not kept, since it is about 190 MB, which can be more than
+        #  32-bit versions of Python can handle.
+        class CountingWriter:
+            def __init__(self, fail_from=None):
+                self.size = 0
                 self.fail_from = fail_from
             def write(self, data):
-                if self.tell() + len(data) >= self.fail_from:
+                if self.fail_from is not None and self.size + len(data) >= self.fail_from:
                     raise OSError(errno.ENOSPC, "No space left on device")
-                return super().write(data)
+                self.size += len(data)
+                return len(data)
+            def flush(self):
+                pass
 
-        full = io.BytesIO()
+        full = CountingWriter()
         big.writeCsv(full)
-        self.assertGreater(len(full.getvalue()), 4096)
+        self.assertGreater(full.size, 4096)
+        fail_last = CountingWriter(full.size)
         with self.assertRaises(OSError):
-            big.writeCsv(FailLastWrite(len(full.getvalue())))
+            big.writeCsv(fail_last)
+        self.assertGreaterEqual(fail_last.size, full.size - 4096)  # i.e., only the last write failed
 
     def test_text_streams(self):
         # A multi-byte UTF-8 character split between two 4096 byte chunks used to fail to decode,
