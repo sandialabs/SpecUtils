@@ -162,6 +162,23 @@ string extension( const string &path )
 }//string extension( const string & )
 
 
+/** Gives the last part of a path, or empty if there isnt one; e.g., for "..", or "some_dir/".
+
+ SpecUtils::filename(...) gives "..", and "some_dir", for these on Windows, but not on other operating systems.
+ */
+string leaf_name( const string &path )
+{
+#ifdef _WIN32
+  const bool ends_in_separator = (!path.empty() && ((path.back() == '/') || (path.back() == '\\')));
+#else
+  const bool ends_in_separator = (!path.empty() && (path.back() == '/'));
+#endif
+
+  const string name = ends_in_separator ? string() : filename( path );
+  return ((name == ".") || (name == "..")) ? string() : name;
+}//string leaf_name( const string &path )
+
+
 unique_ptr<ifstream> open_input( const string &path )
 {
 #ifdef _WIN32
@@ -1529,7 +1546,7 @@ Plan make_plan( const Options &options )
 
   for( const Source &source : plan.input_files )
   {
-    if( filename( source.display_name() ).empty() || (!source.open && !is_file(source.path)) )
+    if( leaf_name( source.display_name() ).empty() || (!source.open && !is_file(source.path)) )
       throw ConvertError( ExitCode::InputMissing, "Input file '" + source.display_name()
                                                   + "' doesnt exist, or cant be accessed." );
   }//for( const Source &source : plan.input_files )
@@ -1618,7 +1635,7 @@ string output_path( const Options &options, const Plan &plan, const Source &sour
 
   if( name.empty() )
   {
-    name = filename( source.display_name() );
+    name = leaf_name( source.display_name() );
     const string ext = to_lower_ascii_copy( extension(name) );
     if( std::count( begin(ns_spectrum_extensions), end(ns_spectrum_extensions), ext ) )
       name = name.substr( 0, name.size() - ext.size() - 1 );
