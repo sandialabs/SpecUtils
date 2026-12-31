@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-2022, macos-14, ubuntu-latest, ubuntu-24.04-arm]
+        platform: [windows-2022, macos-15, ubuntu-latest, ubuntu-24.04-arm]
         #python-version: ["3.9", "3.12"]
         python-version: ["3.12"]
 

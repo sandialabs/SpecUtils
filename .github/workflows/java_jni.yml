@@ -142,14 +142,15 @@ jobs:
         javac --release 8 -classpath .:SpecUtils.jar SpecUtilsTest.java
         java -Djava.library.path=. ${{ matrix.java-extra-flags }} -classpath .:SpecUtils.jar SpecUtilsTest ../bindings/python/examples/passthrough.n42
 
+    # Uses `pwsh`, and not `powershell`, since the older one doesnt read and write files as UTF-8 by default
     - name: Run Java test (Windows)
       if: runner.os == 'Windows'
       working-directory: build
       shell: cmd
       run: |
         copy ..\bindings\java\src\test\java\gov\sandia\specutils\SpecUtilsTest.java .
-        powershell -Command "(Get-Content SpecUtilsTest.java) | Where-Object { $_ -notmatch '^package ' } | Set-Content SpecUtilsTest.java"
-        javac --release 8 -classpath ".;SpecUtils.jar" SpecUtilsTest.java
+        pwsh -Command "(Get-Content SpecUtilsTest.java) | Where-Object { $_ -notmatch '^package ' } | Set-Content SpecUtilsTest.java"
+        javac -encoding UTF-8 --release 8 -classpath ".;SpecUtils.jar" SpecUtilsTest.java
         java -Djava.library.path="Release;." -classpath ".;SpecUtils.jar" SpecUtilsTest ..\bindings\python\examples\passthrough.n42
 
     - name: Build and test CLI example (macOS)
@@ -167,8 +168,8 @@ jobs:
       shell: cmd
       run: |
         copy ..\bindings\java\src\test\java\gov\sandia\specutils\SpecUtilsCli.java .
-        powershell -Command "(Get-Content SpecUtilsCli.java) | Where-Object { $_ -notmatch '^package ' } | Set-Content SpecUtilsCli.java"
-        javac --release 8 -classpath ".;SpecUtils.jar" SpecUtilsCli.java
+        pwsh -Command "(Get-Content SpecUtilsCli.java) | Where-Object { $_ -notmatch '^package ' } | Set-Content SpecUtilsCli.java"
+        javac -encoding UTF-8 --release 8 -classpath ".;SpecUtils.jar" SpecUtilsCli.java
         java -Djava.library.path="Release;." -classpath ".;SpecUtils.jar" SpecUtilsCli ..\bindings\python\examples\passthrough.n42
 
     - name: Prepare artifacts (macOS)

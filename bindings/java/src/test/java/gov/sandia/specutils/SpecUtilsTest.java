@@ -544,6 +544,9 @@ public class SpecUtilsTest {
                     checkThrows("loadFile(Uri) of an N42 file", SpecUtilsException.class,
                                 () -> f.loadFile(testFile, ParserType.Uri));
 
+                    // Failing to load a file may have cleared what was previously loaded
+                    f.loadFile(testFile, ParserType.Auto);
+
                     File html = tempPath(".html");
                     f.writeToFile(html.getPath(), SaveSpectrumAsType.HtmlD3);
                     String text = new String(Files.readAllBytes(html.toPath()), StandardCharsets.UTF_8);
