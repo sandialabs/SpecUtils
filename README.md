@@ -52,6 +52,7 @@ int main() {
 * **SpecUtils_FLT_PARSE_METHOD** : How to parse floating point numbers from text files; options are `FastFloat`, `FromChars`, `boost`, `strtod`.  `Boost` is the fastest method (but requires having boost installed), with `strtod` the slowest but most widely supported.
 * **PERFORM_DEVELOPER_CHECKS** [default OFF]: Performs additional tests during program execution, with failed tests being output to a log file; you normally want these off because they can be slow.  Turning this option on also requires linking to `boost`.
 * **SpecUtils_SHARED_LIB** [default OFF]: Whether to compile a shared library, or static library.
+* **SpecUtils_BUILD_CONVERT** [default OFF]: Builds the `SpecUtilsConvert` library, which converts, filters, sums, and combines spectrum files, and is what the [Cambio](https://github.com/sandialabs/cambio) command line utility uses.  Fill out the `Options` struct in [SpecFileConvert.h](SpecUtils/SpecFileConvert.h) to use this functionality from your own code, or see [SpecFileConvertCli.h](SpecUtils/SpecFileConvertCli.h) to add the Cambio command line syntax to your program.  Link to the `SpecUtilsConvert` CMake target to use.  Requires C++17, but no additional libraries.
 
 ## Bindings to other languages
 `SpecUtils` has explicit bindings to `Python`, `Java`, `Node`, and `C`, with the `C` known to be used from `C`, `Fortran`, and `Rust`.  

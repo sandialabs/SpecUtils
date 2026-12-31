@@ -51,7 +51,7 @@ jobs:
       matrix:
         # ubuntu-24.04-arm gives Linux aarch64 (manylinux and musllinux) wheels, and
         #  windows-11-arm gives Windows ARM64 wheels; both native, so the tests run too.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-2022, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-2022, windows-11-arm]
 
     steps:
     - uses: actions/checkout@v6
@@ -79,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-26]
 
     steps:
     - uses: actions/checkout@v6
@@ -130,7 +130,7 @@ jobs:
           {"artifact-name": "dist-sdist", "release-asset-name": "specutils-python-sdist.zip"},
           {"artifact-name": "dist-ubuntu-latest", "release-asset-name": "specutils-python-wheels-linux-x86_64.zip"},
           {"artifact-name": "dist-ubuntu-24.04-arm", "release-asset-name": "specutils-python-wheels-linux-aarch64.zip"},
-          {"artifact-name": "dist-macos-14", "release-asset-name": "specutils-python-wheels-macos-universal2.zip"},
+          {"artifact-name": "dist-macos-15", "release-asset-name": "specutils-python-wheels-macos-universal2.zip"},
           {"artifact-name": "dist-windows-2022", "release-asset-name": "specutils-python-wheels-windows-x86_64.zip"},
           {"artifact-name": "dist-windows-11-arm", "release-asset-name": "specutils-python-wheels-windows-arm64.zip"}
         ]

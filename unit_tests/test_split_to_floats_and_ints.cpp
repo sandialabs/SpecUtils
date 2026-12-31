@@ -286,6 +286,51 @@ TEST_CASE( "check_trailing_characters"  )
     CHECK_NEAR( results[i], good_input_vals[i], fabs(good_input_vals[i])*0.000001 );
 }
 
+TEST_CASE( "text directly after a number" )
+{
+  // All of the parsing implementations should give the same answers for these; only a delimiter, or the start of another
+  //  number, can come directly after a number.  Hexadecimal is not supported.
+  struct Input
+  {
+    const char *text;
+    bool ok;
+    vector<float> values;
+  };
+
+  const vector<Input> inputs{
+    { "3.0xyz",     false, {3.0f} },
+    { "1 2x 3",     false, {1.0f, 2.0f} },
+    { "1 2 3x",     false, {1.0f, 2.0f, 3.0f} },
+    { "1;2",        false, {1.0f} },
+    { "0x10",       false, {0.0f} },
+    { "1e2f 2",     false, {100.0f} },
+    { "3.0 keV",    false, {3.0f} },
+    { "3.0.5",      true,  {3.0f, 0.5f} },
+    { "3-2",        true,  {3.0f, -2.0f} },
+    { "1.5-2E1 3",  true,  {1.5f, -20.0f, 3.0f} },
+    { "5. 6",       true,  {5.0f, 6.0f} }
+  };
+
+  for( const Input &input : inputs )
+  {
+    const string text = input.text;
+    CAPTURE( text );
+
+    vector<float> results;
+    CHECK_EQ( SpecUtils::split_to_floats( text, results ), input.ok );
+    CHECK( results == input.values );
+
+    results.clear();
+    CHECK_EQ( SpecUtils::split_to_floats( text.c_str(), text.size(), results ), input.ok );
+    CHECK( results == input.values );
+
+    results.clear();
+    CHECK_EQ( SpecUtils::split_to_floats( text.c_str(), results, " ,\t\r\n", false ), input.ok );
+    CHECK( results == input.values );
+  }//for( const Input &input : inputs )
+}//TEST_CASE( "text directly after a number" )
+
+
 TEST_CASE( "check non-null termination"  )
 {
   //Make sure `split_to_floats` that takes in string length actually obeys length, and not

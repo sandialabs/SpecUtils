@@ -199,10 +199,14 @@ namespace
         return false;
 
       const char * const word_end = end_of_word( pos, end, delims );
+      size_t num_used = 0; //number of characters that are part of the number
 
       try
       {
-        double dvalue = stod( string(pos, (word_end - pos)) );
+        // `stod` accepts hexadecimal numbers, but the other parsing implementations dont, so dont let it see the 'x'
+        string word( pos, word_end );
+        word = word.substr( 0, word.find_first_of( "xX" ) );
+        double dvalue = stod( word, &num_used );
 
         if( cambio_fix && (dvalue == 0.0) && ((pos + 1) < word_end) )
         {
@@ -219,7 +223,9 @@ namespace
         return false;
       }
 
-      pos = next_word( word_end, end, delims );
+      // If the number is directly followed by something other than a delimiter, then it must be the start of the next
+      //  number (e.g., a '-'), or else we will return false above; this is the same as the other parsing implementations.
+      pos = next_word( pos + num_used, end, delims );
     }//while( pos < end )
 
     return true;
