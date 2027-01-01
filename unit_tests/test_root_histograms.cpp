@@ -1110,6 +1110,15 @@ TEST_CASE( "Live time from other objects" )
   CHECK_EQ( spec.measurement_at_index( 1 )->live_time(), 7200.0f );
   CHECK_EQ( spec.measurement_at_index( 1 )->real_time(), 9000.0f );
   CHECK_EQ( spec.measurement_at_index( 2 )->live_time(), 1.0f );
+  
+  // The live time can not be longer than the real time, so we cant trust either
+  RootWriter contradicting;
+  contradicting.add_histogram( make_1d( "TH1D", "h", "", kev_axis() ) );
+  contradicting.add_object( 0, "TParameter<double>", "live_time", "", parameter_object( "live_time", 300.0 ) );
+  contradicting.add_object( 0, "TParameter<double>", "real_time", "", parameter_object( "real_time", 200.0 ) );
+  REQUIRE( load( spec, contradicting.write() ) );
+  CHECK_EQ( spec.measurement_at_index( 0 )->live_time(), 1.0f );
+  CHECK_EQ( spec.measurement_at_index( 0 )->real_time(), 1.0f );
 }//TEST_CASE( "Live time from other objects" )
 
 
@@ -1208,6 +1217,31 @@ TEST_CASE( "Two dimensional histograms" )
     REQUIRE( load( relative_spec, relative_writer.write() ) );
     REQUIRE_EQ( relative_spec.num_measurements(), 10 );
     CHECK_EQ( SpecUtils::to_extended_iso_string( relative_spec.measurement_at_index( 1 )->start_time() ).substr( 0, 19 ), "2020-01-01T00:01:00" );
+  }
+  
+  SUBCASE( "Dates of time axes without an offset" )
+  {
+    // If the format doesnt have a date, ROOT takes the axis to be relative to the start of 1995; but it is also common for the values to
+    //  be since 1970.  The test files say they were created 2014-06-13 15:36:01.
+    const double start_1995 = 788918400.0, start_2014 = 1401580800.0; // 2014-06-01 00:00:00
+    const auto first_start_time = [&]( const double lower, const bool expect_warning ) -> string {
+      AxisSpec time( 10, lower, lower + 600.0 );
+      time.time_display = true;
+      time.time_format = "%H:%M";
+      RootWriter writer;
+      writer.add_histogram( make_2d( "TH2F", "h", "", time, kev_axis( 512 ), false ) );
+      SpecUtils::SpecFile spec;
+      REQUIRE( load( spec, writer.write() ) );
+      REQUIRE_EQ( spec.num_measurements(), 10 );
+      CHECK_EQ( spec.measurement_at_index( 0 )->real_time(), 60.0f );
+      CHECK_EQ( SpecUtils::contains( join( spec.parse_warnings() ), "1995" ), expect_warning );
+      const SpecUtils::time_point_t start = spec.measurement_at_index( 0 )->start_time();
+      return SpecUtils::is_special( start ) ? string() : SpecUtils::to_extended_iso_string( start ).substr( 0, 19 );
+    };//first_start_time lambda
+    
+    CHECK_EQ( first_start_time( start_2014 - start_1995, true ), "2014-06-01T00:00:00" );
+    CHECK_EQ( first_start_time( start_2014, false ), "2014-06-01T00:00:00" );
+    CHECK_EQ( first_start_time( 0.0, false ), "" ); // Just the time since the start of the measurement
   }
   
   SUBCASE( "Few rows" )
@@ -1400,6 +1434,124 @@ TEST_CASE( "Long names of directories" )
       CHECK( SpecUtils::contains( join( file.problems() ), "too long" ) );
   }//for( const bool closed : { true, false } )
 }//TEST_CASE( "Long names of directories" )
+
+
+TEST_CASE( "Long names of histograms" )
+{
+  // We dont keep all of very long names, but the histograms must still be different ones
+  const string long_name( 600, 'h' );
+  RootWriter writer;
+  writer.add_histogram( make_1d( "TH1F", long_name + "_1", "", kev_axis() ) );
+  writer.add_histogram( make_1d( "TH1F", long_name + "_2", "", kev_axis() ) );
+  for( const bool closed : { true, false } )
+  {
+    SpecUtils::SpecFile spec;
+    REQUIRE( load( spec, writer.write( closed ) ) );
+    CHECK_EQ( spec.num_measurements(), 2 );
+    const vector<SpecUtils::RootHistogramSamples> hists = SpecUtils::root_histogram_samples( spec );
+    REQUIRE_EQ( hists.size(), 2 );
+    CHECK_LE( hists[0].path.size(), 520 );
+  }//for( const bool closed : { true, false } )
+}//TEST_CASE( "Long names of histograms" )
+
+
+TEST_CASE( "Number of histograms" )
+{
+  const string object = histogram_object( make_1d( "TH1C", "h", "", kev_axis( 64 ) ), false );
+  for( const size_t num_extra : { 0, 1 } )
+  {
+    const size_t limit = 10000;
+    RootWriter writer;
+    for( size_t i = 0; i < (limit + num_extra); ++i )
+      writer.add_object( 0, "TH1C", "h" + to_string( i ), "", object );
+    
+    const SpecUtils::RootFileSummary summary = summarize( writer.write() );
+    CHECK_EQ( summary.num_histograms, limit + num_extra );
+    CHECK_EQ( summary.num_usable, limit );
+    CHECK_EQ( SpecUtils::contains( join( summary.problems ), "only the first 10000" ), (num_extra != 0) );
+  }//for( const size_t num_extra : { 0, 1 } )
+}//TEST_CASE( "Number of histograms" )
+
+
+TEST_CASE( "Small files with a lot in them" )
+{
+  // Very small files can decompress to something large, so there are limits on how much is kept, no matter what it is that is large.
+  const size_t max_list_objects = 100000;
+  
+  Bytes text;
+  const size_t text_layer = text.begin_layer( 1 );
+  text.object();
+  text.str( "x" );
+  text.end_layer( text_layer );
+  
+  // Every object in the lists is valid in the first case, and in the second refers to a class that isnt there
+  for( const bool valid : { true, false } )
+  {
+    CAPTURE( valid );
+    RootWriter writer;
+    writer.add_histogram( make_1d( "TH1F", "hE", "", kev_axis() ) );
+    string list = list_object( vector<ListItem>( 19000, ListItem{ "TObjString", text.data } ),
+                               writer.header_size( "TObjArray", "list0", "" ), true );
+    if( !valid )
+    {
+      const size_t name_pos = list.find( "TObjString" );
+      REQUIRE( name_pos != string::npos );
+      list.replace( name_pos - 4, 4, string( 4, '\0' ) );
+    }
+    for( size_t i = 0; i < 9; ++i )
+      writer.add_object( 0, "TObjArray", "list" + to_string( i ), "", list );
+    const string data = writer.write();
+    
+    stringstream strm( data, ios::in | ios::binary );
+    RH::File file( strm );
+    size_t num_metadata = 0, num_problems = 0;
+    bool has_limit_problem = false;
+    for( const RH::Key &key : file.keys() )
+    {
+      const RH::ReadObjects objects = file.read( key );
+      num_metadata += objects.metadata.size();
+      num_problems += objects.problems.size();
+      has_limit_problem = (has_limit_problem || SpecUtils::contains( join( objects.problems ), "100000" ));
+    }
+    CHECK( has_limit_problem );
+    CHECK_LE( num_metadata, max_list_objects );
+    CHECK_LE( num_problems, 9*1001 );
+    if( valid )
+      CHECK_GT( num_metadata, max_list_objects - 10 );
+    else
+      CHECK_GT( num_problems, 1000 );
+    
+    // What can be used still is, and the user isnt given thousands of messages
+    SpecUtils::SpecFile spec;
+    REQUIRE( load( spec, data ) );
+    CHECK_EQ( spec.num_measurements(), 1 );
+    CHECK_LE( spec.parse_warnings().size(), 10 );
+    CHECK_LE( spec.remarks().size(), 60 );
+  }//for( const bool valid : { true, false } )
+  
+  // Text in the file can be 100s of MB
+  for( const string character : { "a", "\xB5", "\xCE\xB3" } )
+  {
+    string title = "Live time 300 s ";
+    while( title.size() < 200001 )
+      title += character;
+    RootWriter writer;
+    writer.add_object( 0, "TH1F", "h", "", histogram_object( make_1d( "TH1F", "h", title, kev_axis() ), false ) );
+    stringstream strm( writer.write(), ios::in | ios::binary );
+    RH::File file( strm );
+    REQUIRE_EQ( file.keys().size(), 1 );
+    const RH::ReadObjects objects = file.read( file.keys()[0] );
+    REQUIRE_EQ( objects.histograms.size(), 1 );
+    const string &result = objects.histograms[0]->title;
+    CHECK( SpecUtils::valid_utf8( result.data(), result.size() ) );
+    CHECK_LE( result.size(), 4096 );
+    CHECK_GT( result.size(), 4000 );
+    
+    // Cutting text off must not change how its characters are interpreted
+    const string expected = (character == "\xB5") ? "\xC2\xB5" : character;
+    CHECK_EQ( result.substr( 16, 4*expected.size() ), expected + expected + expected + expected );
+  }//for( loop over characters )
+}//TEST_CASE( "Small files with a lot in them" )
 
 
 TEST_CASE( "Not spectra" )
@@ -1768,6 +1920,31 @@ TEST_CASE( "Multiple histograms, choosing between them, and N42 files" )
     }//if( is_2d )
   }//for( size_t choice = 0; choice < 3; ++choice )
 }//TEST_CASE( "Multiple histograms, choosing between them, and N42 files" )
+
+
+TEST_CASE( "Choosing histograms with punctuation in their names" )
+{
+  // Remarks about a histogram start with its name in quotes, and then a colon
+  const string odd_name = "a\": b";
+  const AxisSpec time( 5, 0.0, 5.0, "Time [s]" );
+  RootWriter writer;
+  writer.add_histogram( make_2d( "TH2F", odd_name, "", kev_axis( 512 ), time, true ) );
+  writer.add_histogram( make_2d( "TH2F", "c", "", kev_axis( 512 ), time, true ) );
+  const string data = writer.write();
+  
+  for( const size_t keep : { 0, 1 } )
+  {
+    SpecUtils::SpecFile spec;
+    REQUIRE( load( spec, data ) );
+    const vector<SpecUtils::RootHistogramSamples> hists = SpecUtils::root_histogram_samples( spec );
+    REQUIRE_EQ( hists.size(), 2 );
+    SpecUtils::keep_root_histograms( spec, { hists[keep].remark } );
+    CHECK_EQ( spec.num_measurements(), 5 );
+    const string remarks = join( spec.remarks() );
+    CHECK_EQ( SpecUtils::contains( remarks, "\"a\": b;1\": energy is" ), (keep == 0) );
+    CHECK_EQ( SpecUtils::contains( remarks, "\"c;1\": energy is" ), (keep == 1) );
+  }//for( const size_t keep : { 0, 1 } )
+}//TEST_CASE( "Choosing histograms with punctuation in their names" )
 
 
 TEST_CASE( "Loading by file name" )

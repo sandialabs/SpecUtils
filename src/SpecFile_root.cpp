@@ -103,11 +103,18 @@ namespace
   const double ns_min_unix_time = 631152000.0;
   const double ns_max_unix_time = 4102444800.0;
   
+  // What ROOT takes the values of a time axis to be relative to, if the axis doesnt say (the default of TStyle::GetTimeOffset());
+  //  1995-01-01 00:00:00, in seconds since 1970.
+  const double ns_root_time_offset = 788918400.0;
+  
+  // The start of 2000, which is about when the oldest files we can read are from.
+  const double ns_min_root_file_time = 946684800.0;
+  
   // Limits on what we keep of a file, so files made to use up all the memory wont; 100 million channels is 400 MB of memory.
   const size_t ns_max_num_histograms = 10u * 1000u;
   const size_t ns_max_num_spectra = 200u * 1000u;
   const size_t ns_max_total_channels = 100u * 1000u * 1000u;
-  const size_t ns_max_metadata_objects = 1000;
+  const size_t ns_max_metadata_objects = 1000;  // Separately for the ones directly in the file, and the ones in lists
   const size_t ns_max_metadata_size = 1024u * 1024u;
   const size_t ns_max_metadata_remarks = 50;
   const size_t ns_max_metadata_remark_size = 500;
@@ -1224,15 +1231,25 @@ namespace
   }//void check_contents(...)
   
   
+  double seconds_since_1970( const SpecUtils::time_point_t &time )
+  {
+    return 1.0E-6 * static_cast<double>( chrono::duration_cast<chrono::microseconds>( time.time_since_epoch() ).count() );
+  }
+  
+  
   /** Finds when the time axis starts, for axes that are a date and time.
    
+   @param file_time When the file was created, in seconds since 1970.
    @param seconds_per_unit May be changed, if the unit wasnt given and values are, ex., milliseconds since 1970.
    @param offset Set to the seconds since 1970 of an axis value of zero.
+   @param used_root_default Set to if the file doesnt say what the axis is relative to, so the default of ROOT was used.
    @returns if the axis is a date and time.
    */
-  bool is_absolute_time( const Axis &axis, const bool unit_given, double &seconds_per_unit, double &offset )
+  bool is_absolute_time( const Axis &axis, const bool unit_given, const double file_time, double &seconds_per_unit, double &offset,
+                         bool &used_root_default )
   {
     offset = 0.0;
+    used_root_default = false;
     
     const auto in_range = [&axis]( const double scale, const double start ) -> bool {
       return ((axis.lower*scale + start) >= ns_min_unix_time) && ((axis.upper*scale + start) <= ns_max_unix_time);
@@ -1244,14 +1261,28 @@ namespace
     {
       const size_t date_length = 19;
       const string date_text = axis.time_format.substr( date_pos + 2, date_length );
-      const SpecUtils::time_point_t date = SpecUtils::time_from_string( date_text );
-      const double seconds = 1.0E-6 * static_cast<double>( chrono::duration_cast<chrono::microseconds>( date.time_since_epoch() ).count() );
+      const double seconds = seconds_since_1970( SpecUtils::time_from_string( date_text ) );
       if( in_range( seconds_per_unit, seconds ) )
       {
         offset = seconds;
         return true;
       }
     }//if( the format has a date )
+    
+    // Without a date in the format, values are relative to the default of ROOT; but programs often change this default to 1970, which isnt
+    //  saved to the file.  The two are 25 years apart, so we can tell which it is from when the file was created (some measurements go on
+    //  after this).  An axis that starts soon after 1995 is just of the time since the start of the measurement.
+    if( axis.time_display && (date_pos == string::npos) )
+    {
+      const double one_year = 31557600.0;
+      const double start = axis.lower*seconds_per_unit + ns_root_time_offset;
+      if( (start >= ns_min_root_file_time) && (start <= (file_time + one_year)) && in_range( seconds_per_unit, ns_root_time_offset ) )
+      {
+        offset = ns_root_time_offset;
+        used_root_default = true;
+        return true;
+      }
+    }//if( values may be relative to the default of ROOT )
     
     if( in_range( seconds_per_unit, 0.0 ) )
       return true;
@@ -1346,9 +1377,9 @@ namespace
     add_energy_scale_warning( hist.x, scale, prefix, answer.warnings );
     add_content_warnings( hist, row_sums[0], prefix, answer.warnings );
     
+    budget.use( 1, hist.x.num_bins );
     if( keep_spectra )
     {
-      budget.use( 1, hist.x.num_bins );
       spectrum.counts = spectrum_counts( hist, true, 0 );
       answer.spectra.push_back( spectrum );
     }//if( keep_spectra )
@@ -1357,7 +1388,8 @@ namespace
   }//ConvertedHistogram convert_1d(...)
   
   
-  ConvertedHistogram convert_2d( const Histogram &hist, const bool keep_spectra, Budget &budget )
+  /** @param file_time When the file was created, in seconds since 1970. */
+  ConvertedHistogram convert_2d( const Histogram &hist, const double file_time, const bool keep_spectra, Budget &budget )
   {
     ConvertedHistogram answer;
     answer.directory = hist.directory;
@@ -1392,7 +1424,9 @@ namespace
     const bool is_time = (assumed_time || (choice.other_quantity == Quantity::Time));
     double seconds_per_unit = is_time ? choice.seconds_per_unit : 1.0;
     double time_offset = 0.0;
-    const bool absolute_time = is_time && is_absolute_time( other_axis, choice.time_unit_given, seconds_per_unit, time_offset );
+    bool used_root_default_time = false;
+    const bool absolute_time = is_time && is_absolute_time( other_axis, choice.time_unit_given, file_time, seconds_per_unit, time_offset,
+                                                            used_root_default_time );
     
     vector<double> row_times( num_rows, ns_nominal_time );
     bool time_from_bins = is_time;
@@ -1427,6 +1461,8 @@ namespace
       answer.warnings.push_back( prefix + "does not say what the " + other_axis_name + " is; it was taken to be time, in seconds." );
     else if( is_time && !choice.time_unit_given && !absolute_time && time_from_bins )
       answer.warnings.push_back( prefix + "does not give the unit of time; it was taken to be seconds." );
+    if( used_root_default_time )
+      answer.warnings.push_back( prefix + "does not say what its times are relative to, so the default of ROOT, 1995-01-01, was used." );
     if( is_time && !time_from_bins )
       answer.warnings.push_back( prefix + "has time bins that are too short (or long) to be the time measured for, so one second was"
                                  " used as the live and real time of each." );
@@ -1436,14 +1472,15 @@ namespace
       used_sum += sum;
     add_content_warnings( hist, used_sum, prefix, answer.warnings );
     
-    if( !keep_spectra )
-      return answer;
-    
-    // Each row also has its own copy of the text
-    budget.use( num_rows_kept, energy_axis.num_bins + (answer.marker_remark.size() + title.size())/sizeof(float) );
-    
     const string other_title = choice.other_text.empty() ? other_axis_name.substr( 0, 1 )
                                                          : SpecUtils::RootSpectra::plain_text( choice.other_text );
+    
+    // Each row also has its own copy of the text
+    const size_t text_size = answer.marker_remark.size() + (is_time ? title.size() : other_title.size());
+    budget.use( num_rows_kept, energy_axis.num_bins + text_size/sizeof(float) );
+    
+    if( !keep_spectra )
+      return answer;
     
     answer.spectra.reserve( num_rows_kept );
     for( size_t row = 0; row < num_rows_kept; ++row )
@@ -1522,6 +1559,14 @@ namespace
     if( directory_times.empty() )
       return;
     
+    // The live time can not be longer than the real time, so we must have misunderstood something
+    for( pair<const string,Times> &dir_times : directory_times )
+    {
+      Times &times = dir_times.second;
+      if( (times.real_time > 0.0) && (times.live_time > 1.001*times.real_time) )
+        times.conflicting = true;
+    }
+    
     for( ConvertedHistogram &hist : file.histograms )
     {
       if( hist.has_times )
@@ -1585,7 +1630,7 @@ namespace
   
   /** Reads the file, and makes what can be into spectra.
    
-   @param keep_spectra If false, `ConvertedHistogram::spectra` will be empty; e.g., if just wanting to know what is in the file.
+   @param keep_spectra If false, `ConvertedFile::histograms` will be empty; e.g., if just wanting to know what is in the file.
    
    Throws exception if it isnt a ROOT file.
    */
@@ -1610,8 +1655,26 @@ namespace
     budget.num_spectra = ns_max_num_spectra;
     budget.num_channels = ns_max_total_channels;
     
-    size_t num_metadata_read = 0, num_looked_at = 0;
-    vector<string> read_problems = file.problems();
+    // The creation time is the local time of wherever that was, but we dont need it to be that accurate.
+    const SpecUtils::time_point_t created = file.creation_time().empty() ? SpecUtils::time_point_t{}
+                                                                         : SpecUtils::time_from_string( file.creation_time() );
+    const double file_time = seconds_since_1970( SpecUtils::is_special( created )
+                                                 ? chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() )
+                                                 : created );
+    
+    const size_t max_reasons = 8, max_names = 4;
+    size_t num_metadata_read = 0, num_list_metadata = 0, num_looked_at = 0;
+    bool too_many_histograms = false;
+    
+    // There may be a lot of problems, so only the ones we will use are kept
+    size_t num_read_problems = 0;
+    vector<string> read_problems;
+    const auto add_read_problems = [&]( const vector<string> &problems ){
+      num_read_problems += problems.size();
+      for( size_t i = 0; (i < problems.size()) && (read_problems.size() < max_reasons); ++i )
+        read_problems.push_back( problems[i] );
+    };//add_read_problems lambda
+    add_read_problems( file.problems() );
     
     // The histograms not used, grouped by why not.  The vector is to keep the order.
     struct NotUsed
@@ -1619,7 +1682,6 @@ namespace
       size_t num_histograms = 0;
       vector<string> first_names;
     };//struct NotUsed
-    const size_t max_reasons = 8, max_names = 4;
     vector<string> not_used_reasons;
     map<string,NotUsed> not_used;
     
@@ -1651,13 +1713,26 @@ namespace
           break;
       }//switch( kind of object )
       
-      if( num_looked_at >= ns_max_num_histograms )
+      if( (num_looked_at >= ns_max_num_histograms) && (kind != ObjectKind::Metadata) )
+      {
+        too_many_histograms = true;
         continue;
+      }
       
       ReadObjects objects = file.read( key );
       
-      read_problems.insert( end(read_problems), begin(objects.problems), end(objects.problems) );
-      answer.metadata.insert( end(answer.metadata), begin(objects.metadata), end(objects.metadata) );
+      add_read_problems( objects.problems );
+      for( Metadata &data : objects.metadata )
+      {
+        if( kind == ObjectKind::Container )
+        {
+          if( num_list_metadata >= ns_max_metadata_objects )
+            break;
+          num_list_metadata += 1;
+        }
+        answer.metadata.push_back( std::move(data) );
+      }//for( Metadata &data : objects.metadata )
+      
       for( const pair<const string,size_t> &name_count : objects.other_objects )
       {
         if( is_tree( name_count.first ) )
@@ -1670,20 +1745,20 @@ namespace
         answer.summary.num_histograms += objects.histograms.size();
       for( shared_ptr<const Histogram> &hist : objects.histograms )
       {
-        num_looked_at += 1;
         if( num_looked_at >= ns_max_num_histograms )
         {
-          read_problems.push_back( "there are too many histograms in the file; only the first "
-                                   + std::to_string( ns_max_num_histograms ) + " were looked at" );
+          too_many_histograms = true;
           break;
         }
+        num_looked_at += 1;
         
         try
         {
           assert( hist );
-          ConvertedHistogram converted = (hist->num_dimensions == 2) ? convert_2d( *hist, keep_spectra, budget )
+          ConvertedHistogram converted = (hist->num_dimensions == 2) ? convert_2d( *hist, file_time, keep_spectra, budget )
                                                                      : convert_1d( *hist, keep_spectra, budget );
-          answer.histograms.push_back( std::move(converted) );
+          if( keep_spectra )
+            answer.histograms.push_back( std::move(converted) );
           answer.summary.num_usable += 1;
         }catch( std::exception &e )
         {
@@ -1704,6 +1779,10 @@ namespace
     make_titles_unique( answer.histograms );
     
     
+    if( too_many_histograms )
+      answer.summary.problems.push_back( "There are too many histograms in the file; only the first "
+                                         + std::to_string( ns_max_num_histograms ) + " were looked at." );
+    
     // Summarize the problems, without making a list of hundreds of histograms
     for( size_t i = 0; i < not_used_reasons.size(); ++i )
     {
@@ -1723,15 +1802,11 @@ namespace
       answer.summary.problems.push_back( message );
     }//for( size_t i = 0; i < not_used_reasons.size(); ++i )
     
-    for( size_t i = 0; i < read_problems.size(); ++i )
-    {
-      if( i >= max_reasons )
-      {
-        answer.summary.problems.push_back( "There were " + std::to_string( read_problems.size() - i ) + " more problems reading the file." );
-        break;
-      }
-      answer.summary.problems.push_back( "Could not read: " + read_problems[i] );
-    }//for( size_t i = 0; i < read_problems.size(); ++i )
+    for( const string &problem : read_problems )
+      answer.summary.problems.push_back( "Could not read: " + problem );
+    if( num_read_problems > read_problems.size() )
+      answer.summary.problems.push_back( "There were " + std::to_string( num_read_problems - read_problems.size() )
+                                         + " more problems reading the file." );
     
     answer.warnings.insert( end(answer.warnings), begin(answer.summary.problems), end(answer.summary.problems) );
     
@@ -1888,10 +1963,13 @@ void keep_root_histograms( SpecFile &file, const std::set<std::string> &remarks_
     vector<string> answer;
     for( const string &note : notes )
     {
-      const size_t pos = note.find( "\": " );
-      if( (pos == string::npos) || !removed_prefixes.count( note.substr( 0, pos + 3 ) ) )
+      // The name of the histogram may also have what ends the prefix in it
+      bool is_removed = false;
+      for( size_t pos = note.find( "\": " ); !is_removed && (pos != string::npos); pos = note.find( "\": ", pos + 1 ) )
+        is_removed = (removed_prefixes.count( note.substr( 0, pos + 3 ) ) != 0);
+      if( !is_removed )
         answer.push_back( note );
-    }
+    }//for( const string &note : notes )
     return answer;
   };//without_removed lambda
   

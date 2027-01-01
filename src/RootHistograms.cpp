@@ -114,8 +114,14 @@ namespace
   const int ns_max_list_depth = 8;
   const size_t ns_max_list_objects = 20u * 1000u;
   
+  // For all the lists of a file.  An object in a list can be less than 10 bytes, but takes a lot more memory than this once read.
+  const size_t ns_max_total_list_objects = 100u * 1000u;
+  
   // Text longer than this (ex., a macro, or a configuration saved in the file) is cut off.
   const size_t ns_max_text_size = 4096;
+  
+  // How much of the text in the file is looked at; is more than the above, as white space is removed.
+  const size_t ns_max_raw_text_size = 4 * ns_max_text_size;
   
   // The first part of the headers of records is a fixed size, and nearly always the text also fits in this.
   const size_t ns_typical_key_size = 512;
@@ -162,7 +168,18 @@ namespace
   {
     string name = clean_text( input );
     if( name.size() > ns_max_name_size )
-      SpecUtils::utf8_limit_str_size( name, ns_max_name_size );
+    {
+      // Objects are told apart by their names, so end it with a hash (FNV-1a) of the whole name
+      uint64_t hash = 14695981039346656037ull;
+      for( const char c : input )
+        hash = (hash ^ static_cast<unsigned char>( c )) * 1099511628211ull;
+      
+      char ending[32];
+      snprintf( ending, sizeof(ending), "...%016llx", static_cast<unsigned long long>( hash ) );
+      SpecUtils::utf8_limit_str_size( name, ns_max_name_size - strlen( ending ) );
+      name += ending;
+    }//if( the name is too long )
+    
     return name;
   }//string clean_name( const string &input )
   
@@ -278,13 +295,22 @@ namespace
       return big_endian_double( take( 8 ) );
     }
     
-    /** Text with its length before it. */
+    /** Text with its length before it; if it is very long, only the first part of it is returned. */
     string read_string()
     {
       size_t length = read_uint8();
       if( length == 255 )
         length = read_uint32();
       const unsigned char * const d = take( length );
+      
+      if( length > ns_max_raw_text_size )
+      {
+        // Dont stop in the middle of a UTF-8 character, or the text will no longer be recognized as being UTF-8
+        length = ns_max_raw_text_size;
+        for( size_t i = 0; (i < 3) && ((d[length] & 0xC0) == 0x80); ++i )
+          --length;
+      }//if( the text is very long )
+      
       return string( reinterpret_cast<const char *>(d), length );
     }
     
@@ -566,6 +592,9 @@ namespace
     /** Positions given within an object are from the start of its header; see #class_name_at */
     size_t header_size;
     int cycle;
+    
+    /** How many more objects in lists can be read from the file; is never null. */
+    size_t *num_list_objects_left;
   };//struct ObjectContext
   
   
@@ -1018,10 +1047,12 @@ namespace
     
     for( int32_t index = 0; index < num_objects; ++index )
     {
-      if( static_cast<size_t>(index) >= ns_max_list_objects )
+      const bool at_file_limit = (*context.num_list_objects_left == 0);
+      if( at_file_limit || (static_cast<size_t>(index) >= ns_max_list_objects) )
       {
-        add_problem( result.problems, "\"" + path + "\": only the first " + std::to_string(ns_max_list_objects)
-                                      + " objects of this list were read" );
+        add_problem( result.problems, "\"" + path + "\": only the first " + std::to_string(index) + " objects of this list were read"
+                                      + (at_file_limit ? (", as the limit for all the lists of a file is "
+                                                          + std::to_string(ns_max_total_list_objects)) : string()) );
         return;
       }
       
@@ -1035,6 +1066,7 @@ namespace
         if( (object_size < 4) || (object_size > reader.remaining()) )
           throw runtime_error( "has an object with an invalid size" );
         const size_t object_end = reader.pos() + object_size;
+        *context.num_list_objects_left -= 1;
         
         string object_class;
         try
@@ -1375,6 +1407,7 @@ File::File( std::istream &input )
     m_object_bytes_left( ns_max_total_object_size ),
     m_list_bytes_left( ns_max_key_list_size ),
     m_num_entries( 0 ),
+    m_num_list_objects_left( ns_max_total_list_objects ),
     m_creation_time(),
     m_keys(),
     m_problems(),
@@ -1694,6 +1727,7 @@ ReadObjects File::read( const Key &key )
     context.data = object_data( key );
     context.header_size = key.header_size;
     context.cycle = key.cycle;
+    context.num_list_objects_left = &m_num_list_objects_left;
     
     Reader reader( *context.data, context.data->size() );
     read_object( context, reader, key.class_name, key.directory, key.name, 0, result );

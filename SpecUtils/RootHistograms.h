@@ -290,6 +290,9 @@ namespace RootHistograms
     /** Reads an object.
 
      Does not throw exception if the object cant be read, but instead `ReadObjects::problems` will say so.
+
+     There are limits to how much will be read in total from a file (e.g., for the objects in lists), so reading an object multiple
+     times may eventually not work.
      */
     ReadObjects read( const Key &key );
 
@@ -309,6 +312,7 @@ namespace RootHistograms
     uint64_t m_object_bytes_left;
     uint64_t m_list_bytes_left;
     size_t m_num_entries;
+    size_t m_num_list_objects_left;
     
     std::string m_creation_time;
     std::vector<Key> m_keys;
