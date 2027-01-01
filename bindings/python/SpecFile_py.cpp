@@ -28,6 +28,7 @@
 #include "3rdparty/date/include/date/date.h"
 
 #include "SpecUtils/SpecFile.h"
+#include "SpecUtils/RootHistograms.h"
 #include "SpecUtils/EnergyCalibration.h"
 
 
@@ -505,6 +506,7 @@ private:
         case SpecUtils::ParserType::AspectSpc: type = "Aspect SPC"; break;
         case SpecUtils::ParserType::Asc: type = "ASC"; break;
         case SpecUtils::ParserType::Mpa: type = "MPA"; break;
+        case SpecUtils::ParserType::Root: type = "ROOT"; break;
 #if( SpecUtils_ENABLE_URI_SPECTRA )
         case SpecUtils::ParserType::Uri: type = "URI"; break;
 #endif
@@ -675,6 +677,15 @@ private:
       }
       return false;
     };
+
+    // As `SpecFile::load_file` does, dont try any of the other parsers for ROOT files.
+    reset_stream();
+    const bool is_root_file = SpecUtils::RootHistograms::is_root_file( input );
+    if( is_root_file )
+    {
+      success = try_parser( [&]() { return info->load_from_root( input ); } );
+      goto done;
+    }
 
     if( !orig_file_ending.empty() )
     {
@@ -1078,6 +1089,11 @@ bool loadFromAsc_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
 bool loadFromMpa_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
     PythonInputStream input(pystream);
     return info->load_from_mpa(input);
+}
+
+bool loadFromRoot_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
+    PythonInputStream input(pystream);
+    return info->load_from_root(input);
 }
 
 bool loadFromTka_wrapper(SpecUtils::SpecFile* info, py::object pystream) {
@@ -1993,6 +2009,7 @@ NB_MODULE(SpecUtils, m) {
   .value("Uri", SpecUtils::ParserType::Uri)
 #endif
   .value("Mpa", SpecUtils::ParserType::Mpa)
+  .value("Root", SpecUtils::ParserType::Root)
   .value("Auto", SpecUtils::ParserType::Auto);
 
 
@@ -2403,6 +2420,8 @@ m.def("polynomialCoefToFullRangeFraction",
          "Load GADRAS ASCII (.asc) format data from input stream")
     .def("loadFromMpa", &loadFromMpa_wrapper, "input"_a,
          "Load FAST ComTec .mpa format data from input stream")
+    .def("loadFromRoot", &loadFromRoot_wrapper, "input"_a,
+         "Load the TH1 and TH2 histograms of a CERN ROOT file from input stream")
     .def("loadFromTka", &loadFromTka_wrapper, "input"_a,
          "Load TKA format data from input stream")
     .def("loadFromMultiact", &loadFromMultiact_wrapper, "input"_a,

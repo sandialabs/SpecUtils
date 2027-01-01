@@ -720,6 +720,7 @@ TEST_CASE( "TestCWrapperEnumsAndFileIO" )
   CHECK_EQ( (int)SpecUtils_Parser_Uri, 26 );
   CHECK_EQ( (int)SpecUtils_Parser_Mpa, 27 );
   CHECK_EQ( (int)SpecUtils_Parser_Auto, 28 );
+  CHECK_EQ( (int)SpecUtils_Parser_Root, 29 );
   CHECK_EQ( (int)SpecUtils_SaveAsAsc, 14 );
   CHECK_EQ( (int)SpecUtils_SaveAsHtmlD3, 15 );
   CHECK_EQ( (int)SpecUtils_SaveAsTemplate, 16 );

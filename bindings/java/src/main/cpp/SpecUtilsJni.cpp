@@ -499,7 +499,8 @@ const EnumEntry sm_parser_types[] = {
 #if( SpecUtils_ENABLE_URI_SPECTRA )
   ENUM_ENTRY( SpecUtils_Parser_, Uri ),
 #endif
-  ENUM_ENTRY( SpecUtils_Parser_, Mpa ), ENUM_ENTRY( SpecUtils_Parser_, Auto )
+  ENUM_ENTRY( SpecUtils_Parser_, Mpa ), ENUM_ENTRY( SpecUtils_Parser_, Root ),
+  ENUM_ENTRY( SpecUtils_Parser_, Auto )
 };
 
 const EnumEntry sm_save_types[] = {

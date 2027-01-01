@@ -102,7 +102,9 @@ static_assert( static_cast<int>(SpecUtils_ParserType::SpecUtils_Parser_Asc) == s
 static_assert( (static_cast<int>(SpecUtils::ParserType::Asc) + 1 + SpecUtils_ENABLE_URI_SPECTRA)
                 == static_cast<int>(SpecUtils::ParserType::Mpa),
               "SpecUtils_ParserType needs updating (new optional C++ format? update to_cpp_parser_type)" );
-static_assert( (static_cast<int>(SpecUtils::ParserType::Mpa) + 1) == static_cast<int>(SpecUtils::ParserType::Auto),
+static_assert( (static_cast<int>(SpecUtils::ParserType::Mpa) + 1) == static_cast<int>(SpecUtils::ParserType::Root),
+              "SpecUtils_ParserType needs updating (new C++ format? update to_cpp_parser_type)" );
+static_assert( (static_cast<int>(SpecUtils::ParserType::Root) + 1) == static_cast<int>(SpecUtils::ParserType::Auto),
               "SpecUtils_ParserType needs updating (new C++ format? update to_cpp_parser_type)" );
 
 
@@ -580,6 +582,9 @@ namespace // - private functions for this file
 #endif
       case SpecUtils_Parser_Mpa:
         answer = SpecUtils::ParserType::Mpa;
+        return true;
+      case SpecUtils_Parser_Root:
+        answer = SpecUtils::ParserType::Root;
         return true;
       case SpecUtils_Parser_Auto:
         answer = SpecUtils::ParserType::Auto;

@@ -162,7 +162,8 @@ enum SpecUtils_ParserType
   SpecUtils_Parser_Asc = 25,
   SpecUtils_Parser_Uri = 26,  /* Only if built with SpecUtils_ENABLE_URI_SPECTRA */
   SpecUtils_Parser_Mpa = 27,
-  SpecUtils_Parser_Auto = 28
+  SpecUtils_Parser_Auto = 28,
+  SpecUtils_Parser_Root = 29  /* After Auto, so the existing values didnt have to change */
 };//enum SpecUtils_ParserType
 
 /** Loads spectrum file from only the spectrum file format specified.  i.e., if input file is any-other format

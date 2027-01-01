@@ -39,6 +39,7 @@ public enum ParserType {
     Asc,
     Uri,
     Mpa,
+    Root,
     Auto;
 
     public static ParserType fromOrdinal(int ordinal) {

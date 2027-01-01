@@ -38,7 +38,10 @@ public enum ParserType
 
     Mpa = 27,
 
-    Auto = 28
+    Auto = 28,
+
+    /// <summary>Histograms from CERN ROOT files.</summary>
+    Root = 29
 }
 
 /// <summary>

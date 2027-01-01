@@ -26,6 +26,7 @@
 #include <sstream>
 
 #include "SpecUtils/SpecFile.h"
+#include "SpecUtils/SpecFile_root.h"
 
 #include "fuzz_interface.h"
 
@@ -252,6 +253,18 @@ int run_file_parse_fuzz( const uint8_t *data, size_t size )
     stringstream strm( datastr, ios_base::in );
     if( spec.load_from_mpa( strm ) )
       test_write_output( spec );
+  }
+
+  {
+    SpecUtils::SpecFile spec;
+    stringstream strm( datastr, ios_base::in );
+    if( spec.load_from_root( strm ) )
+      test_write_output( spec );
+  }
+
+  {
+    stringstream strm( datastr, ios_base::in );
+    SpecUtils::summarize_root_file( strm );
   }
 
   {

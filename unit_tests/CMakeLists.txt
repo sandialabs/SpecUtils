@@ -201,6 +201,13 @@ add_test(
   WORKING_DIRECTORY ${test_data_dir}
 )
 
+add_executable( test_root_histograms test_root_histograms.cpp )
+target_link_libraries( test_root_histograms PRIVATE SpecUtils )
+add_test(
+  NAME TestRootHistograms
+  COMMAND $<TARGET_FILE:test_root_histograms> ${COMMON_TEST_ARGS} -- ${DATA_DIR_ARGS}
+)
+
 if( SpecUtils_ENABLE_URI_SPECTRA )
   add_executable( test_uri_spectrum test_uri_spectrum.cpp )
   target_link_libraries( test_uri_spectrum PRIVATE SpecUtils )

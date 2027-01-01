@@ -146,7 +146,7 @@ const ModelName ns_model_names[] = {
 const char * const ns_spectrum_extensions[] = {
   "txt", "csv", "pcf", "xml", "n42", "chn", "spc", "dat", "cnf", "spe", "js", "json", "html", "css",
   "phd", "lzs", "lis", "mca", "gam", "mps", "spm", "icd", "tka", "rco", "uri", "asc", "mpa", "gxml",
-  "jac", "spex", "spef", "sps", "iec", "icd1"
+  "jac", "spex", "spef", "sps", "iec", "icd1", "root"
 };
 
 

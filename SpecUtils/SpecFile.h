@@ -193,6 +193,8 @@ enum class ParserType : int
 #endif
   /** FastComTec MPANT ASCII (.mpa) format. */
   Mpa,
+  /** One and two dimensional histograms from files of the CERN ROOT framework. */
+  Root,
 
   /** Automatically determine format - should be safe to be used with any format
    that can be parsed.  Will first guess format based on file extension, then
@@ -1808,6 +1810,8 @@ public:
   bool load_multiact_file( const std::string &filename );
   /** Load a FastComTec MPANT ASCII (.mpa) file. */
   bool load_mpa_file( const std::string &filename );
+  /** Load the histograms of a CERN ROOT file; see #load_from_root. */
+  virtual bool load_root_file( const std::string &filename );
   bool load_phd_file( const std::string &filename );
   bool load_lzs_file( const std::string &filename );
   bool load_radiacode_file( const std::string &filename );
@@ -1941,6 +1945,16 @@ public:
    own energy calibration and the caluse flag.
    */
   bool load_from_mpa( std::istream &input );
+
+  /** Load the histograms (TH1 and TH2) of a CERN ROOT file that look to be spectra.
+   
+   Each one dimensional histogram is given its own sample number, as is each row of a two dimensional histogram.  If there is only a
+   single 2D histogram, the file will be marked as #passthrough.
+   
+   See SpecFile_root.h for finding out which histogram a sample is from, for keeping only some of the histograms, and for getting why
+   histograms were not used.
+   */
+  virtual bool load_from_root( std::istream &input );
 
   /** Load from PHD file.
    As of 20191005 only tested on a limited number of files.

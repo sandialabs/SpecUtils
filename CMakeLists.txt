@@ -136,6 +136,8 @@ set( sources
      src/SpecFile_mps.cpp
      src/SpecFile_multiact.cpp
      src/SpecFile_mpa.cpp
+     src/SpecFile_root.cpp
+     src/RootHistograms.cpp
      src/SpecFile_uraider.cpp
      src/SpecFile_radiacode.cpp
      src/SpecFile_xml_other.cpp
@@ -165,6 +167,8 @@ set( headers
      SpecUtils/DateTime.h
      SpecUtils/ParseUtils.h
      SpecUtils/SpecFile_location.h
+     SpecUtils/SpecFile_root.h
+     SpecUtils/RootHistograms.h
      SpecUtils/RapidXmlUtils.hpp
      SpecUtils/CAMIO.h
 )

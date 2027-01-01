@@ -59,8 +59,10 @@
 #include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/SpecFile_root.h"
 #include "SpecUtils/SpecUtilsAsync.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
+#include "SpecUtils/RootHistograms.h"
 #include "SpecUtils/SpecFile_location.h"
 #include "SpecUtils/EnergyCalibration.h"
 #include "SpecUtils/SerialToDetectorModel.h"
@@ -4515,6 +4517,21 @@ const Measurement &Measurement::operator=( const Measurement &rhs )
 
 
 
+namespace
+{
+  bool is_root_file_at_path( const std::string &filename )
+  {
+#ifdef _WIN32
+    ifstream input( convert_from_utf8_to_utf16(filename).c_str(), ios_base::binary|ios_base::in );
+#else
+    ifstream input( filename.c_str(), ios_base::binary|ios_base::in );
+#endif
+    
+    return input.is_open() && RootHistograms::is_root_file( input );
+  }//bool is_root_file_at_path( const std::string &filename )
+}//namespace
+
+
 bool SpecFile::load_file( const std::string &filename,
                ParserType parser_type,
                std::string orig_file_ending )
@@ -4635,6 +4652,10 @@ bool SpecFile::load_file( const std::string &filename,
       success = load_mpa_file( filename );
     break;
 
+    case ParserType::Root:
+      success = load_root_file( filename );
+    break;
+
     case ParserType::Auto:
     {
       bool triedPcf = false, triedSpc = false, triedAspectSpc = false,
@@ -4646,6 +4667,13 @@ bool SpecFile::load_file( const std::string &filename,
           triedLzs = false, triedXmlScanData = false, triedJson = false,
           tried_gxml = false, triedRadiaCode = false, tried_uri = false,
           triedSpectraLine = false, triedAsc = false, triedMpa = false;
+      
+      // ROOT files can be many GB, but are easily recognized, so we wont try any of the other parsers on them.
+      if( is_root_file_at_path( filename ) )
+      {
+        success = load_root_file( filename );
+        break;
+      }
       
       if( orig_file_ending.empty() )
         orig_file_ending = filename;
@@ -6072,6 +6100,12 @@ void SpecFile::cleanup_after_load( const unsigned int flags )
       
       is_passthrough = (10*nnotadjacent < nadjacent);
     }//if( !is_passthrough && pt_num_items>20 )
+    
+    // Spectra from ROOT histograms often dont have the actual times (so are given one second), so for them being a time series is
+    //  instead decided by if they are all from the same 2D histogram.
+    const RootTimeSeries root_status = root_time_series_status( *this );
+    if( root_status != RootTimeSeries::NotRootHistograms )
+      is_passthrough = (root_status == RootTimeSeries::Yes);
     
   
     if( all_same_num_bins )
